@@ -1,0 +1,28 @@
+# Virtual environments
+.venv/
+venv/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Run outputs, docs build, local experiments
+runs/
+scratch/
+docs/_build/
+
+# Internal design docs and local agent working agreement
+/docs/design/
+AGENTS.md
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/
