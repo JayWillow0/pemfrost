@@ -160,8 +160,67 @@ def nucleation_supercooling_trigger(
     return ops.smooth_step((t_freeze_k - temperature_k) - supercooling_threshold_k, gate_width_k)
 
 
+def cnt_heterogeneous_nucleation_rate_m2_s(
+    temperature_k: Any,
+    t_freeze_k: Any = T_MELT_WATER,
+    *,
+    sigma_il_n_per_m: float = 0.0317,
+    rho_ice_kg_per_m3: float = 917.0,
+    l_fus_j_per_kg: float = L_FUS_REF,
+    contact_factor: float = 0.02,
+    j0_m2_s: float = 1.0e28,
+) -> Any:
+    """Physical heterogeneous Classical Nucleation Theory (CNT) surface rate :math:`J_s` [m^-2 s^-1].
+
+    Equation
+    --------
+    .. math::
+        \\Delta G^*_{\\text{het}} = \\frac{16\\pi \\sigma_{il}^3 f(\\theta_c)}
+        {3 (\\rho_i L_{\\text{fus}} \\Delta T / T_f)^2},
+        \\quad J_s(T, T_f) = J_0 \\exp\\left(-\\frac{\\Delta G^*_{\\text{het}}}{k_B T}\\right)
+
+    Parameters
+    ----------
+    temperature_k : float, ndarray, or CasADi expression
+        Local temperature [K].
+    t_freeze_k : float, ndarray, or CasADi expression
+        Equilibrium freezing temperature :math:`T_f` [K].
+    sigma_il_n_per_m : float
+        Ice-liquid interfacial tension [N/m] (default 0.0317 N/m).
+    rho_ice_kg_per_m3 : float
+        Ice mass density [kg/m^3] (default 917.0 kg/m^3).
+    l_fus_j_per_kg : float
+        Latent heat of fusion [J/kg].
+    contact_factor : float
+        Heterogeneous catalytic wetting potency :math:`f(\\theta_c) \\in (0, 1]`
+        (assumption calibrated to PEMFC carbon/ionomer cold-start onset near -6 to -10 degC).
+    j0_m2_s : float
+        Pre-exponential heterogeneous surface attempt frequency [m^-2 s^-1]
+        (default ``1e28 m^-2 s^-1``; Pruppacher & Klett 2010).
+
+    Returns
+    -------
+    float, ndarray, or CasADi expression
+        Surface nucleation rate :math:`J_s` [m^-2 s^-1] (identically 0 for ``T >= T_f``).
+
+    References
+    ----------
+    H. R. Pruppacher & J. D. Klett, *Microphysics of Clouds and Precipitation* (2010);
+    M. Zang et al., *Energy* 271 (2023) 126993.
+    """
+    dt_sc = ops.smooth_pos(t_freeze_k - temperature_k, 1e-3)
+    dg_v = rho_ice_kg_per_m3 * l_fus_j_per_kg * dt_sc / t_freeze_k
+    barrier = (16.0 * 3.141592653589793 * (sigma_il_n_per_m**3) * contact_factor) / (
+        3.0 * dg_v * dg_v
+    )
+    exponent = ops.minimum(barrier / (K_BOLTZMANN * temperature_k), 700.0)
+    gate = ops.smooth_step(t_freeze_k - temperature_k, 0.05)
+    return gate * j0_m2_s * ops.exp(-exponent)
+
+
+@register_correlation("phase.nucleation_model", "cnt_barrier_gate")
 @register_correlation("phase.nucleation_model", "cnt_heterogeneous")
-def nucleation_cnt_heterogeneous(
+def nucleation_cnt_barrier_gate(
     temperature_k: Any,
     t_freeze_k: Any = T_MELT_WATER,
     params: Any = None,
@@ -170,9 +229,17 @@ def nucleation_cnt_heterogeneous(
     rho_ice_kg_per_m3: float = 917.0,
     l_fus_j_per_kg: float = L_FUS_REF,
     contact_factor: float = 0.02,
-    prefactor: float = 1.0e8,
+    prefactor: float = 1.0e14,
 ) -> Any:
-    """Classical Nucleation Theory (CNT) heterogeneous freezing activation factor in ``[0, 1]``.
+    """Continuum CNT barrier-based freezing activation gate in ``[0, 1]``.
+
+    Note
+    ----
+    This is a deterministic continuum barrier-based activation factor suitable for
+    smooth macroscale DAE integration (representing :math:`1 - \\exp(-J_s A_{\\text{eff}} \\tau)`
+    at a lumped pore area-time scale ``prefactor``). For discrete stochastic
+    Poisson nucleation events per pore, use ``nucleation_mode="cnt_stochastic"``
+    in pore-network simulations backed by :func:`cnt_heterogeneous_nucleation_rate_m2_s`.
 
     Equation
     --------
@@ -184,6 +251,9 @@ def nucleation_cnt_heterogeneous(
     ----------
     contact_factor : float
         Heterogeneous geometric catalytic factor :math:`f(\\theta_{\\text{ice}}) \\in (0, 1]`.
+    prefactor : float
+        Dimensionless lumped attempt scale :math:`J_0 A_{\\text{eff}} \\tau_{\\text{char}}`
+        (assumption: ``1e14`` aligns smooth activation onset near 8-9 K supercooling).
 
     References
     ----------
@@ -198,6 +268,10 @@ def nucleation_cnt_heterogeneous(
     raw = prefactor * ops.exp(-exponent)
     gate = ops.smooth_step(t_freeze_k - temperature_k, 0.05)
     return gate * (1.0 - ops.exp(-raw))
+
+
+# Backward-compatible alias
+nucleation_cnt_heterogeneous = nucleation_cnt_barrier_gate
 
 
 # ---------------------------------------------------------------------------
@@ -280,9 +354,11 @@ def _default_rate_nl(state: Mapping[str, Any], params: Any) -> Any:
     s_l = state["s_l"]
     q_n = state["q_n"]
     q_l = state["q_l"]
-    # Forward desorption when lam > lam_thresh; reverse absorption requires liquid present
-    raw_fwd = k_nl * c_ion_site * ops.maximum(lam - lam_thresh, 0.0)
-    raw_rev = k_nl * c_ion_site * ops.maximum(lam_thresh - lam, 0.0) * ops.smooth_step(s_l, 1e-4)
+    # Forward desorption when lam > lam_thresh; reverse absorption requires liquid present (C2 zero-exact ramp)
+    raw_fwd = k_nl * c_ion_site * ops.smooth_relu(lam - lam_thresh, 1e-3)
+    raw_rev = (
+        k_nl * c_ion_site * ops.smooth_relu(lam_thresh - lam, 1e-3) * ops.smooth_step(s_l, 1e-4)
+    )
     return ops.smooth_donor(raw_fwd - raw_rev, q_n, q_l, ref=100.0, rel_eps=1e-6)
 
 
@@ -322,7 +398,7 @@ def _default_rate_nf(state: Mapping[str, Any], params: Any) -> Any:
     q_f = state["q_f"]
     seeded = ops.smooth_step(q_f, 1.0)
     eff_freeze = freeze_gate + (1.0 - freeze_gate) * subzero_gate * seeded
-    r_freeze = eff_freeze * k_nf_freeze * c_ion_site * ops.maximum(lam - lam_sat, 0.0)
+    r_freeze = eff_freeze * k_nf_freeze * c_ion_site * ops.smooth_relu(lam - lam_sat, 1e-3)
     r_melt = melt_gate * k_nf_melt * q_f
     return ops.smooth_donor(r_freeze - r_melt, q_n, q_f, ref=100.0, rel_eps=1e-6)
 
@@ -339,8 +415,8 @@ def _default_rate_vl(state: Mapping[str, Any], params: Any) -> Any:
     q_v = state["q_v"]
     q_l = state["q_l"]
     dp = p_v - p_sat_l
-    r_cond = k_cond * eps_gas * ops.maximum(dp, 0.0) / (R_GAS * t)
-    r_evap = k_evap * state["eps"] * s_l * ops.maximum(-dp, 0.0) / (R_GAS * t)
+    r_cond = k_cond * eps_gas * ops.smooth_relu(dp, 1e-1) / (R_GAS * t)
+    r_evap = k_evap * state["eps"] * s_l * ops.smooth_relu(-dp, 1e-1) / (R_GAS * t)
     return ops.smooth_donor(r_cond - r_evap, q_v, q_l, ref=10.0, rel_eps=1e-6)
 
 
@@ -364,8 +440,8 @@ def _default_rate_vi(state: Mapping[str, Any], params: Any) -> Any:
     dp = p_v - p_sat_i
     seeded = ops.smooth_step(s_i, 1e-3)
     eff_desub = freeze_gate + (1.0 - freeze_gate) * subzero_gate * seeded
-    r_desub = eff_desub * k_desub * eps_gas * ops.maximum(dp, 0.0) / (R_GAS * t)
-    r_sub = k_sub * state["eps"] * s_i * ops.maximum(-dp, 0.0) / (R_GAS * t)
+    r_desub = eff_desub * k_desub * eps_gas * ops.smooth_relu(dp, 1e-1) / (R_GAS * t)
+    r_sub = k_sub * state["eps"] * s_i * ops.smooth_relu(-dp, 1e-1) / (R_GAS * t)
     return ops.smooth_donor(r_desub - r_sub, q_v, q_i, ref=10.0, rel_eps=1e-6)
 
 

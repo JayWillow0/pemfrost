@@ -822,7 +822,11 @@ class MacroModel:
             N_v_face[an_ch_face] = 0.0
 
         if bc_an_liq == "dirichlet_reservoir":
-            N_l_face[an_ch_face] = -mob_l[g] * (p_c[g] - 0.0) / dx_half
+            if self.gas_transport_mode == "darcy_pressure":
+                dp_l_an_ch = (P_gas[g] + p_c[g]) - p_an_ch
+            else:
+                dp_l_an_ch = p_c[g] - 0.0
+            N_l_face[an_ch_face] = -mob_l[g] * dp_l_an_ch / dx_half
         else:
             N_l_face[an_ch_face] = 0.0
 
@@ -864,7 +868,11 @@ class MacroModel:
             N_v_face[ca_ch_face] = 0.0
 
         if bc_ca_liq == "dirichlet_reservoir":
-            N_l_face[ca_ch_face] = -mob_l[g] * (0.0 - p_c[g]) / dx_half
+            if self.gas_transport_mode == "darcy_pressure":
+                dp_l_ca_ch = p_ca_ch - (P_gas[g] + p_c[g])
+            else:
+                dp_l_ca_ch = 0.0 - p_c[g]
+            N_l_face[ca_ch_face] = -mob_l[g] * dp_l_ca_ch / dx_half
         else:
             N_l_face[ca_ch_face] = 0.0
 
@@ -940,10 +948,18 @@ class MacroModel:
                     N_o2_face[f] = -do2_f * (c_o2[R] - c_o2[L]) / dx_f + co2_up * u_g_f
                     N_n2_face[f] = -dn2_f * (c_n2[R] - c_n2[L]) / dx_f + cn2_up * u_g_f
 
-                # Smooth upwind capillary liquid flux N_l = -mob_l_up * grad(p_c)
-                dp_c = p_c[L] - p_c[R]  # positive -> flow L to R
-                mob_l_up = _smooth_upwind(dp_c, mob_l[L], mob_l[R], 1.0)
-                N_l_face[f] = -mob_l_up * (p_c[R] - p_c[L]) / dx_f
+                # Smooth upwind liquid Darcy flux:
+                # p_l = P_gas + p_c under darcy_pressure (exact two-phase Darcy);
+                # p_l = p_c under isobaric_fick (uniform gas pressure).
+                if self.gas_transport_mode == "darcy_pressure":
+                    p_l_L = P_gas[L] + p_c[L]
+                    p_l_R = P_gas[R] + p_c[R]
+                else:
+                    p_l_L = p_c[L]
+                    p_l_R = p_c[R]
+                dp_l_lr = p_l_L - p_l_R  # positive -> flow L to R
+                mob_l_up = _smooth_upwind(dp_l_lr, mob_l[L], mob_l[R], 1.0)
+                N_l_face[f] = -mob_l_up * (p_l_R - p_l_L) / dx_f
 
             # Advected enthalpy strictly across interior faces where mass flows between L and R
             if (s.has_ionomer[L] and s.has_ionomer[R]) or same_an_gas or same_ca_gas:

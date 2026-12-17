@@ -254,3 +254,135 @@ def test_strict_huo2019_vs_standard_preset_contract_and_eq11_branches() -> None:
         d_sm = float(ionomer_diffusivity_huo2019_eq11_smooth(lam_val, 303.15))
         assert d_lit > 0.0 and d_sm > 0.0
         assert d_sm == pytest.approx(d_lit, rel=0.05)
+
+
+def test_smooth_relu_c2_smoothness_and_darcy_liquid_gas_pressure_coupling() -> None:
+    """Verify C2 zero-exact ops.smooth_relu and two-phase Darcy grad(P_gas + p_c) liquid transport."""
+    import casadi as ca
+    import numpy as np
+
+    from pemfrost.diagnostics import audit_conservation
+    from pemfrost.physics.phase_change import (
+        PhaseChangeGraph,
+        cnt_heterogeneous_nucleation_rate_m2_s,
+        nucleation_cnt_barrier_gate,
+    )
+
+    # 1. ops.smooth_relu exactness & CasADi AD derivative continuity
+    w = 1.0e-2
+    assert float(ops.smooth_relu(-1.0, w)) == 0.0
+    assert float(ops.smooth_relu(0.0, w)) == 0.0
+    assert float(ops.smooth_relu(w, w)) == pytest.approx(w)
+    assert float(ops.smooth_relu(2.5, w)) == pytest.approx(2.5)
+    with pytest.raises(ValueError, match="positive"):
+        ops.smooth_relu(1.0, 0.0)
+
+    x_sym = ca.SX.sym("x")
+    y_sym = ops.smooth_relu(x_sym, w)
+    dy_fn = ca.Function("dy", [x_sym], [ca.jacobian(y_sym, x_sym)])
+    assert float(dy_fn(-1e-4)) == 0.0
+    assert float(dy_fn(0.0)) == 0.0
+    assert float(dy_fn(w)) == pytest.approx(1.0)
+    assert float(dy_fn(2.0 * w)) == pytest.approx(1.0)
+    # Strictly monotone across the transition band
+    xs = np.linspace(-w, 2.0 * w, 50)
+    ys = np.asarray(ops.smooth_relu(xs, w), dtype=float)
+    assert np.all(np.diff(ys) >= -1e-15)
+
+    # 2. PhaseChangeGraph vl driving force has continuous derivative across p_v == p_sat_l
+    graph = PhaseChangeGraph.default()
+    pv_sym = ca.SX.sym("pv")
+    st_sym = {
+        "T": 263.15,
+        "t_freeze": 273.15,
+        "eps": 0.3,
+        "eps_gas": 0.25,
+        "s_l": 0.1,
+        "s_i": 0.05,
+        "p_v": pv_sym,
+        "p_sat_l": 286.0,
+        "p_sat_i": 260.0,
+        "lam": 8.0,
+        "lam_eq": 8.0,
+        "lam_liq_eq": 14.0,
+        "lam_sat": 7.0,
+        "c_ion_site": 500.0,
+        "freeze_gate": 1.0,
+        "melt_gate": 0.0,
+        "subzero_gate": 1.0,
+        "q_n": 4000.0,
+        "q_f": 0.0,
+        "q_v": 5.0,
+        "q_l": 1000.0,
+        "q_i": 500.0,
+        "k_nv": 1.0,
+        "k_nl": 1.0,
+        "k_vl_cond": 1.0,
+        "k_vl_evap": 1.0,
+        "k_vi_desub": 1.0,
+        "k_vi_sub": 1.0,
+        "k_li_freeze": 1.0,
+        "k_li_melt": 1.0,
+        "k_nf_freeze": 1.0,
+        "k_nf_melt": 1.0,
+    }
+    rates_sym, _ = graph.evaluate("CL", st_sym)
+    dr_dpv = ca.Function("dr_dpv", [pv_sym], [ca.jacobian(rates_sym["vl"], pv_sym)])
+    # Zero slope on both sides of p_v == p_sat_l -> C1 continuous (no kink!)
+    assert abs(float(dr_dpv(286.0 - 1e-6))) < 1e-6
+    assert abs(float(dr_dpv(286.0 + 1e-6))) < 1e-6
+
+    # 3. Dual CNT Mode (a) continuum barrier gate & physical SI J_s(T)
+    assert float(cnt_heterogeneous_nucleation_rate_m2_s(273.15, 273.15)) == 0.0
+    assert float(cnt_heterogeneous_nucleation_rate_m2_s(275.0, 273.15)) == 0.0
+    js_vals = [
+        float(cnt_heterogeneous_nucleation_rate_m2_s(273.15 - dt, 273.15))
+        for dt in (2, 5, 8, 12, 16)
+    ]
+    assert all(b >= a for a, b in zip(js_vals[:-1], js_vals[1:], strict=True))
+    assert js_vals[-1] > 1e15
+    assert float(nucleation_cnt_barrier_gate(270.15, 273.15)) < 1e-3
+    assert float(nucleation_cnt_barrier_gate(261.15, 273.15)) > 0.9
+    rep_cnt = lint_model(
+        MacroModel("standard", overrides={"phase.nucleation_model": "cnt_barrier_gate"})
+    )
+    assert rep_cnt.ok and rep_cnt.is_smooth
+
+    # 4. Macro Darcy liquid flux includes grad(P_gas) under darcy_pressure (and conserves budgets)
+    res_darcy = solve_macro(
+        "standard",
+        t_end_s=15.0,
+        overrides={"macro.gas_transport": "darcy_pressure", "macro.lambda_init": 6.5},
+    )
+    assert res_darcy.termination.classification == "physical"
+    audit_conservation(
+        res_darcy, water_tol=1e-7, energy_tol=1e-7, charge_tol=1e-7, species_tol=1e-6
+    )
+
+    # Direct flux-sensitivity proof: equal s_l across cathode CL cells with imposed P_gas gradient
+    # drives nonzero liquid flux in darcy_pressure mode vs zero flux in isobaric_fick mode.
+    m_darcy = MacroModel("standard", overrides={"macro.gas_transport": "darcy_pressure"})
+    m_fick = MacroModel("standard", overrides={"macro.gas_transport": "isobaric_fick"})
+    x_test = m_darcy.initial_differential_state()
+    z_test = m_darcy.initial_algebraic_guess(x_test)
+    # Place uniform liquid saturation in cathode CL & MPL (zero grad(p_c)) and perturb q_n2 in cell 12
+    ql_fs = m_darcy.registry.diff_fields["q_l"]
+    qn2_fs = m_darcy.registry.diff_fields["q_n2"]
+    for loc, g in enumerate(ql_fs.cell_indices):
+        if m_darcy.stack.is_cathode_cl[g]:
+            x_test[ql_fs.start + loc] = (
+                0.25 * float(m_darcy.stack.porosity[g]) * (998.0 / 0.01801528)
+            )
+    # Boost N2 inventory in the first cathode CL cell to create a pure grad(P_gas) with grad(p_c) == 0
+    ccl_first = int(np.flatnonzero(m_darcy.stack.is_cathode_cl)[0])
+    for loc, g in enumerate(qn2_fs.cell_indices):
+        if g == ccl_first:
+            x_test[qn2_fs.start + loc] *= 1.15
+    ode_darcy = np.asarray(m_darcy.evaluate_system(0.0, x_test, z_test).ode, dtype=float)
+    ode_fick = np.asarray(m_fick.evaluate_system(0.0, x_test, z_test).ode, dtype=float)
+    # Extract dq_l in ccl_first: darcy_pressure drains liquid down grad(P_gas), unlike isobaric_fick
+    loc_ccl0 = next(loc for loc, g in enumerate(ql_fs.cell_indices) if g == ccl_first)
+    dql_darcy = float(ode_darcy[ql_fs.start + loc_ccl0])
+    dql_fick = float(ode_fick[ql_fs.start + loc_ccl0])
+    assert abs(dql_darcy - dql_fick) > 1.0
+    assert dql_darcy < dql_fick  # elevated P_gas pushes liquid out of ccl_first

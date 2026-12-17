@@ -173,6 +173,30 @@ def smooth_step(x: ScalarOrExpr, width: float) -> ScalarOrExpr:
     return u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
 
 
+def smooth_relu(x: ScalarOrExpr, width: float = 1e-6) -> ScalarOrExpr:
+    """C2 zero-exact smooth positive ramp: ``0`` for ``x <= 0``, ``x`` for ``x >= width``.
+
+    .. math::
+        \\mathrm{smooth\\_relu}(x, w) = x \\, S(\\mathrm{clip}(x / w, 0, 1))
+
+    where :math:`S` is the C2 quintic smootherstep. Because :math:`S(0) = S'(0) = 0`
+    and :math:`S(1) = 1, S'(1) = S''(1) = 0`, the ramp vanishes identically for
+    :math:`x \\le 0`, equals :math:`x` identically for :math:`x \\ge w`, is strictly
+    non-negative and monotone increasing, and is C2 continuous everywhere (avoiding
+    the derivative kink of ``maximum(x, 0)`` in stiff DAE Jacobians).
+
+    Parameters
+    ----------
+    x : float, ndarray, or CasADi expression
+        Input driving force.
+    width : float, optional
+        Positive transition width over ``[0, width]`` (default ``1e-6``).
+    """
+    if width <= 0.0:
+        raise ValueError(f"smooth_relu width must be positive, got {width}.")
+    return x * smooth_step(x, width)
+
+
 def smooth_blend(
     x: ScalarOrExpr,
     x0: ScalarOrExpr,

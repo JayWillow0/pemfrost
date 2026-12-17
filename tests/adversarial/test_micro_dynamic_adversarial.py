@@ -378,3 +378,238 @@ def test_dynamic_pnm_decoupled_melting_gate_preserves_subzero_ice() -> None:
     # Ice MUST melt after warming to 283.15 K
     assert s_i[-1] < 0.25 * s_i[idx_8]
     assert res.budget.water_rel_residual < 1e-12
+
+
+def test_cnt_stochastic_poisson_nucleation_and_bypasses() -> None:
+    """Discrete Poisson CNT nucleation shows stochastic onset, seed reproducibility, and melt reset."""
+    net = build_cl_standard(n_pores=180, seed=61)
+
+    # Trigger case: moderate supercooling (-8 C, dT=8 K) triggers stochastic pore nucleation
+    cfg_a = DynamicPNMConfig(
+        t_end_s=8.0,
+        dt_s=0.5,
+        temperature_k=265.15,
+        lambda_init=9.5,
+        orr_rate_const_m_per_s=5.0e-6,
+        nucleation_mode="cnt_stochastic",
+        nucleation_seed=101,
+        use_gibbs_thomson=False,
+        k_li_freeze_per_s=3.0,
+    )
+    res_a1 = run_dynamic_pnm(net, cfg_a)
+    res_a2 = run_dynamic_pnm(net, cfg_a)
+    assert res_a1.budget.water_rel_residual < 1e-12
+    assert float(res_a1.scalars["nucleated_pore_fraction"][-1]) > 0.05
+    assert float(res_a1.scalars["ice_saturation_cl"][-1]) > 0.01
+
+    # Bypass 1: identical seed is bit-for-bit reproducible; different seed yields valid distinct trajectory
+    np.testing.assert_array_equal(
+        res_a1.scalars["ice_saturation_cl"], res_a2.scalars["ice_saturation_cl"]
+    )
+    np.testing.assert_array_equal(
+        res_a1.scalars["nucleated_pore_fraction"], res_a2.scalars["nucleated_pore_fraction"]
+    )
+    cfg_b = DynamicPNMConfig(
+        t_end_s=8.0,
+        dt_s=0.5,
+        temperature_k=265.15,
+        lambda_init=9.5,
+        orr_rate_const_m_per_s=5.0e-6,
+        nucleation_mode="cnt_stochastic",
+        nucleation_seed=202,
+        use_gibbs_thomson=False,
+        k_li_freeze_per_s=3.0,
+    )
+    res_b = run_dynamic_pnm(net, cfg_b)
+    assert res_b.budget.water_rel_residual < 1e-12
+    # At moderate supercooling, independent seeds differ in stochastic pore-by-pore onset
+    assert not np.allclose(
+        res_a1.scalars["nucleated_pore_fraction"],
+        res_b.scalars["nucleated_pore_fraction"],
+        atol=1e-12,
+    )
+
+    # Non-trigger case: mild supercooling (-2 C) has negligible J_s -> liquid remains supercooled
+    res_mild = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=5.0,
+            dt_s=0.5,
+            temperature_k=271.15,
+            lambda_init=9.5,
+            orr_rate_const_m_per_s=5.0e-6,
+            nucleation_mode="cnt_stochastic",
+            nucleation_seed=101,
+            use_gibbs_thomson=False,
+            k_li_freeze_per_s=3.0,
+        ),
+    )
+    assert float(res_mild.scalars["nucleated_pore_fraction"][-1]) == 0.0
+    assert float(res_mild.scalars["ice_saturation_cl"][-1]) == 0.0
+    assert float(res_mild.scalars["liquid_saturation_cl"][-1]) > 0.01
+
+    # Bypass 2: warming above T_f melts ice AND resets the nucleation latch
+    def freeze_melt_schedule(t_s: float) -> float:
+        return 263.15 if t_s < 4.0 else 285.15
+
+    res_reset = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=10.0,
+            dt_s=0.5,
+            temperature_k=freeze_melt_schedule,
+            lambda_init=9.5,
+            orr_rate_const_m_per_s=5.0e-6,
+            nucleation_mode="cnt_stochastic",
+            nucleation_seed=101,
+            use_gibbs_thomson=False,
+            k_li_freeze_per_s=3.0,
+            k_li_melt_per_s=4.0,
+            min_active_pt_ratio=0.0,
+        ),
+    )
+    assert float(np.max(res_reset.scalars["nucleated_pore_fraction"])) > 0.1
+    assert float(res_reset.scalars["nucleated_pore_fraction"][-1]) < 0.05
+    assert res_reset.budget.water_rel_residual < 1e-12
+
+    # Bypass 3: invalid CNT parameters rejected immediately
+    with pytest.raises(ParameterError):
+        DynamicPNMConfig(cnt_contact_factor=0.0)
+    with pytest.raises(ParameterError):
+        DynamicPNMConfig(cnt_contact_factor=1.5)
+    with pytest.raises(ParameterError):
+        DynamicPNMConfig(cnt_j0_m2_s=-1.0)
+
+
+def test_micro_butler_volmer_kinetics_and_local_o2_series_resistance_bypasses() -> None:
+    """Shared BV kinetics and optional Henry+ionomer+ice local O2 resistance conserve O2 and resist bypasses."""
+    from pemfrost.physics.electrochem import (
+        effective_surface_reaction_velocity,
+        local_o2_series_resistance,
+    )
+
+    # Pointwise local_o2_series_resistance & effective_surface_reaction_velocity sanity
+    r_dry = float(local_o2_series_resistance(5.0e-9, 0.0, 263.15))
+    r_icy = float(local_o2_series_resistance(5.0e-9, 10.0e-9, 263.15))
+    r_warm = float(local_o2_series_resistance(5.0e-9, 0.0, 333.15))
+    assert r_dry > 0.0
+    assert r_icy > r_dry  # ice film adds resistance
+    assert r_dry > r_warm  # colder ionomer has lower O2 diffusivity -> higher resistance
+    k_eff = float(effective_surface_reaction_velocity(1.0e2, r_icy))
+    assert 0.0 < k_eff <= 1.0 / r_icy + 1e-12
+
+    net = build_cl_mpl_composite(n_pores_cl=160, n_pores_mpl=200, seed=71)
+
+    # 1. Kinetics mode: BV current scales sharply with |eta_c|; local O2 resistance reduces current
+    res_bv_lo = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=2.0,
+            dt_s=0.5,
+            temperature_k=263.15,
+            reaction_mode="kinetics",
+            kinetics_mode="butler_volmer",
+            cathode_overpotential_v=-0.60,
+            use_local_o2_resistance=False,
+        ),
+    )
+    res_bv_hi = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=2.0,
+            dt_s=0.5,
+            temperature_k=263.15,
+            reaction_mode="kinetics",
+            kinetics_mode="butler_volmer",
+            cathode_overpotential_v=-0.72,
+            use_local_o2_resistance=False,
+        ),
+    )
+    res_bv_res = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=2.0,
+            dt_s=0.5,
+            temperature_k=263.15,
+            reaction_mode="kinetics",
+            kinetics_mode="butler_volmer",
+            cathode_overpotential_v=-0.72,
+            use_local_o2_resistance=True,
+        ),
+    )
+    assert (
+        res_bv_hi.scalars["apparent_current_a_per_m2"][0]
+        > 3.0 * res_bv_lo.scalars["apparent_current_a_per_m2"][0]
+    )
+    assert (
+        res_bv_res.scalars["apparent_current_a_per_m2"][0]
+        < res_bv_hi.scalars["apparent_current_a_per_m2"][0]
+    )
+    assert res_bv_res.budget.max_o2_flux_rel_residual < 1e-10
+    assert res_bv_res.budget.water_rel_residual < 1e-12
+
+    # 2. Galvanostatic BV mode: tracks 800 A/m^2, solves unified eta_c, and voltage drops with ice growth
+    res_galv_bv = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=8.0,
+            dt_s=0.5,
+            temperature_k=258.15,
+            lambda_init=7.0,
+            reaction_mode="galvanostatic",
+            kinetics_mode="butler_volmer",
+            target_current_a_per_m2=800.0,
+            use_local_o2_resistance=True,
+            k_li_freeze_per_s=3.0,
+        ),
+    )
+    assert res_galv_bv.termination.status == "completed"
+    np.testing.assert_allclose(res_galv_bv.scalars["apparent_current_a_per_m2"], 800.0, rtol=1e-5)
+    assert np.all(res_galv_bv.scalars["cathode_overpotential_v"] < 0.0)
+    assert np.all(np.isfinite(res_galv_bv.scalars["cell_voltage_est_v"]))
+    assert (
+        res_galv_bv.scalars["cell_voltage_est_v"][-1] < res_galv_bv.scalars["cell_voltage_est_v"][0]
+    )
+    assert res_galv_bv.budget.max_o2_flux_rel_residual < 1e-10
+    assert res_galv_bv.budget.water_rel_residual < 1e-12
+
+    # Bypass 1: high voltage_cutoff_v triggers physical event:voltage_cutoff cleanly
+    res_vcut = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=4.0,
+            dt_s=0.5,
+            temperature_k=263.15,
+            reaction_mode="galvanostatic",
+            kinetics_mode="butler_volmer",
+            target_current_a_per_m2=1000.0,
+            voltage_cutoff_v=0.95,
+        ),
+    )
+    assert res_vcut.termination.status == "event:voltage_cutoff"
+    assert res_vcut.termination.classification == "physical"
+
+    # Bypass 2: impossible current in BV + local O2 resistance triggers physical O2 limit with exact conservation
+    res_lim_bv = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=4.0,
+            dt_s=0.5,
+            temperature_k=263.15,
+            reaction_mode="galvanostatic",
+            kinetics_mode="butler_volmer",
+            target_current_a_per_m2=2.0e5,
+            use_local_o2_resistance=True,
+            stop_on_o2_limit=True,
+        ),
+    )
+    assert res_lim_bv.termination.status == "event:o2_mass_transfer_limit"
+    assert res_lim_bv.termination.classification == "physical"
+    assert res_lim_bv.budget.max_o2_flux_rel_residual < 1e-10
+    assert res_lim_bv.budget.water_rel_residual < 1e-12
+
+    # Bypass 3: non-positive local O2 diffusivity or unsupported kinetics_mode raises ParameterError
+    with pytest.raises(ParameterError):
+        DynamicPNMConfig(local_d_o2_ice_m2_per_s=0.0)
+    with pytest.raises(ParameterError):
+        DynamicPNMConfig(kinetics_mode="unknown")  # type: ignore[arg-type]

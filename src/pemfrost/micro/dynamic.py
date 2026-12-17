@@ -52,10 +52,17 @@ from pemfrost.micro.transport import (
     prune_dead_clusters,
 )
 from pemfrost.physics.constants import FARADAY, M_H2O, P_ATM, R_GAS, T_MELT_WATER
+from pemfrost.physics.electrochem import (
+    effective_surface_reaction_velocity,
+    kinetics_symmetric_bv,
+    local_o2_series_resistance,
+    reversible_potential_linear_huo,
+)
 from pemfrost.physics.phase_change import (
+    cnt_heterogeneous_nucleation_rate_m2_s,
     freeze_temperature_gibbs_thomson,
     melting_smooth_gate,
-    nucleation_cnt_heterogeneous,
+    nucleation_cnt_barrier_gate,
     nucleation_smooth_gate,
     nucleation_supercooling_trigger,
     resolve_product_water_weights,
@@ -77,7 +84,14 @@ from pemfrost.physics.transport import (
 )
 
 ReactionControlMode = Literal["kinetics", "galvanostatic"]
-NucleationMode = Literal["smooth_gate", "supercooling_trigger", "cnt_heterogeneous"]
+KineticsMode = Literal["linear", "butler_volmer"]
+NucleationMode = Literal[
+    "smooth_gate",
+    "supercooling_trigger",
+    "cnt_heterogeneous",
+    "cnt_barrier_gate",
+    "cnt_stochastic",
+]
 PsatMode = Literal["murphy_koop", "huo2019"]
 TemperatureSchedule = float | Callable[[float], float]
 
@@ -93,19 +107,46 @@ class DynamicPNMConfig:
     y_o2_gdl: float = 0.21
     rh_gdl: float = 0.0
     lambda_init: float = 4.0
-    # Reaction control
+    # Reaction control & electrochemistry
     reaction_mode: ReactionControlMode = "kinetics"
+    kinetics_mode: KineticsMode = "linear"
     target_current_a_per_m2: float = 1000.0
     orr_rate_const_m_per_s: float = 4.0e-6  # effective surface O2 reaction velocity [m/s]
     max_galvanostatic_k_m_per_s: float = (
         10.0  # physical ceiling on galvanostatic surface rate [m/s]
     )
     stop_on_o2_limit: bool = True
+    # Shared Butler-Volmer cathode kinetics parameters (used when kinetics_mode="butler_volmer")
+    cathode_overpotential_v: float = -0.65  # fixed eta_c [V] in reaction_mode="kinetics"
+    i0_pt_ref_a_per_m2: float = (
+        3.0e-2  # specific Pt exchange current density at orr_t_ref_k [A/m^2_Pt]
+    )
+    orr_ea_j_per_mol: float = 67000.0  # ORR activation energy [J/mol] (Jiao & Li 2009 / Huo 2019)
+    orr_alpha_c: float = 1.0  # cathodic transfer coefficient [-]
+    orr_tafel_multiplier: float = 2.0  # Tafel slope divisor matching macro symmetric_bv [-]
+    orr_c_ref_mol_per_m3: float = 40.88  # reference O2 concentration [mol/m^3]
+    orr_t_ref_k: float = 353.15  # reference temperature [K]
+    voltage_cutoff_v: float = 0.20  # physical low-voltage shutdown threshold [V]
+    # Optional local series O2 transport resistance (Henry + ionomer film + annular ice film)
+    # Low-temperature parameter defaults are project assumptions tuned to Chen (2019) / Greszler (2012) / Xu (2026)
+    use_local_o2_resistance: bool = False
+    local_henry_o2_pa_m3_per_mol: float = (
+        3.16e4  # assumption: O2 Henry constant in Nafion [Pa*m^3/mol]
+    )
+    local_d_o2_ion_ref_m2_per_s: float = (
+        8.45e-10  # assumption: ref O2 diffusivity in Nafion at 353.15 K [m^2/s]
+    )
+    local_ea_d_ion_j_per_mol: float = 20000.0  # assumption: ionomer O2 diffusion Ea [J/mol]
+    local_k_dis_m_per_s: float = 0.02  # assumption: gas-ionomer dissolution velocity [m/s]
+    local_d_o2_ice_m2_per_s: float = 1.0e-12  # assumption: solid-ice film O2 diffusivity [m^2/s]
     product_water_weights: tuple[float, float, float] = (1.0, 0.0, 0.0)
     # Phase change & freezing physics
     psat_mode: PsatMode = "murphy_koop"
     nucleation_mode: NucleationMode = "smooth_gate"
     supercooling_threshold_k: float = 5.0
+    nucleation_seed: int = 42  # explicit PRNG seed for nucleation_mode="cnt_stochastic"
+    cnt_contact_factor: float = 0.02  # assumption: heterogeneous CNT wetting factor f(theta_c) [-]
+    cnt_j0_m2_s: float = 1.0e28  # heterogeneous CNT surface prefactor [m^-2 s^-1]
     use_gibbs_thomson: bool = True
     k_nv_per_s: float = 1.0
     k_nl_per_s: float = 1.0
@@ -154,6 +195,30 @@ class DynamicPNMConfig:
             raise ParameterError(
                 f"tpb_beta_ice and tpb_beta_liquid must be non-negative, got ({self.tpb_beta_ice}, {self.tpb_beta_liquid})."
             )
+        if self.kinetics_mode not in ("linear", "butler_volmer"):
+            raise ParameterError(f"Unsupported kinetics_mode '{self.kinetics_mode}'.")
+        if self.nucleation_mode not in (
+            "smooth_gate",
+            "supercooling_trigger",
+            "cnt_heterogeneous",
+            "cnt_barrier_gate",
+            "cnt_stochastic",
+        ):
+            raise ParameterError(f"Unsupported nucleation_mode '{self.nucleation_mode}'.")
+        if not (0.0 < self.cnt_contact_factor <= 1.0):
+            raise ParameterError(
+                f"cnt_contact_factor must be in (0, 1], got {self.cnt_contact_factor}."
+            )
+        if self.cnt_j0_m2_s <= 0.0:
+            raise ParameterError(f"cnt_j0_m2_s must be positive, got {self.cnt_j0_m2_s}.")
+        if self.i0_pt_ref_a_per_m2 <= 0.0 or self.orr_c_ref_mol_per_m3 <= 0.0:
+            raise ParameterError("i0_pt_ref_a_per_m2 and orr_c_ref_mol_per_m3 must be positive.")
+        if (
+            self.local_d_o2_ion_ref_m2_per_s <= 0.0
+            or self.local_k_dis_m_per_s <= 0.0
+            or self.local_d_o2_ice_m2_per_s <= 0.0
+        ):
+            raise ParameterError("Local O2 resistance diffusivities and k_dis must be positive.")
         resolve_product_water_weights(self.product_water_weights)
 
 
@@ -223,6 +288,7 @@ def _eval_nucleation_gates(
     temperature_k: float,
     t_freeze_pore: np.ndarray,
     supercooling_threshold_k: float,
+    cnt_contact_factor: float = 0.02,
 ) -> np.ndarray:
     if mode == "smooth_gate":
         return np.asarray(nucleation_smooth_gate(temperature_k, t_freeze_pore), dtype=float)
@@ -235,9 +301,66 @@ def _eval_nucleation_gates(
             ),
             dtype=float,
         )
-    if mode == "cnt_heterogeneous":
-        return np.asarray(nucleation_cnt_heterogeneous(temperature_k, t_freeze_pore), dtype=float)
-    raise ParameterError(f"Unsupported nucleation_mode '{mode}'.")
+    if mode in ("cnt_heterogeneous", "cnt_barrier_gate"):
+        return np.asarray(
+            nucleation_cnt_barrier_gate(
+                temperature_k,
+                t_freeze_pore,
+                contact_factor=cnt_contact_factor,
+            ),
+            dtype=float,
+        )
+    raise ParameterError(f"Unsupported deterministic nucleation_mode '{mode}'.")
+
+
+def _bv_intrinsic_surface_rate_m_per_s(
+    eta_c_v: float,
+    temperature_k: float,
+    cfg: DynamicPNMConfig,
+) -> float:
+    """Intrinsic first-order Pt-surface O2 velocity [m/s] from shared Butler-Volmer kinetics."""
+    j_bv = float(
+        kinetics_symmetric_bv(
+            cfg.orr_c_ref_mol_per_m3,
+            eta_c_v,
+            temperature_k,
+            1.0,
+            a_j0_ref=cfg.i0_pt_ref_a_per_m2,
+            c_ref=cfg.orr_c_ref_mol_per_m3,
+            gamma=1.0,
+            ea_j_per_mol=cfg.orr_ea_j_per_mol,
+            t_ref_k=cfg.orr_t_ref_k,
+            alpha=cfg.orr_alpha_c,
+            tafel_multiplier=cfg.orr_tafel_multiplier,
+        )
+    )
+    # Cathodic ORR current is negative by project sign convention
+    return max(-j_bv, 0.0) / (4.0 * FARADAY * cfg.orr_c_ref_mol_per_m3)
+
+
+def _compute_local_o2_resistance_pore(
+    network: PorousNetwork,
+    s_i: np.ndarray,
+    temperature_k: float,
+    cfg: DynamicPNMConfig,
+) -> np.ndarray:
+    """Per-pore local series O2 transport resistance [s/m] (Henry + ionomer + annular ice film)."""
+    delta_ion = np.asarray(network.pore_props["ionomer_thickness_m"], dtype=float)
+    delta_ice = network.pore_radius * (1.0 - np.sqrt(np.maximum(1.0 - s_i, 0.0)))
+    return np.asarray(
+        local_o2_series_resistance(
+            delta_ion,
+            delta_ice,
+            temperature_k,
+            henry_o2_pa_m3_per_mol=cfg.local_henry_o2_pa_m3_per_mol,
+            d_o2_ion_ref_m2_per_s=cfg.local_d_o2_ion_ref_m2_per_s,
+            ea_d_ion_j_per_mol=cfg.local_ea_d_ion_j_per_mol,
+            t_ref_ion_k=cfg.orr_t_ref_k,
+            k_dis_m_per_s=cfg.local_k_dis_m_per_s,
+            d_o2_ice_m2_per_s=cfg.local_d_o2_ice_m2_per_s,
+        ),
+        dtype=float,
+    )
 
 
 def _solve_o2_reaction_diffusion(
@@ -353,11 +476,12 @@ def _solve_galvanostatic_o2(
     eff_pt_area: np.ndarray,
     target_o2_mol_s: float,
     max_k_m_per_s: float,
+    r_local_pore: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float, float, bool]:
     """Solve O2-conserving galvanostatic reaction-diffusion for a scalar rate multiplier.
 
     Finds ``k_scale in [0, max_k_m_per_s]`` such that the coupled Kirchhoff
-    network balance ``sum_q g_pq (c_p - c_q) + k_scale * A_Pt,p * c_p = 0``
+    network balance ``sum_q g_pq (c_p - c_q) + k_eff,p(k_scale) * A_Pt,p * c_p = 0``
     satisfies ``sum(r_o2) == target_o2_mol_s`` without post-solve rescaling.
     When ``target_o2_mol_s`` exceeds the physical O2 transport/kinetic supply
     limit at ``max_k_m_per_s``, returns the exact supply-limited solution with
@@ -371,7 +495,14 @@ def _solve_galvanostatic_o2(
         return np.zeros(n_p, dtype=float), np.zeros(n_p, dtype=float), 0.0, 0.0, True
 
     def _eval(k_val: float) -> tuple[np.ndarray, np.ndarray, float, float]:
-        return _solve_o2_reaction_diffusion(network, g_o2, perc, c_o2_gdl, k_val * eff_pt_area)
+        if r_local_pore is not None:
+            k_eff = np.asarray(
+                effective_surface_reaction_velocity(k_val, r_local_pore), dtype=float
+            )
+            k_rxn = k_eff * eff_pt_area
+        else:
+            k_rxn = k_val * eff_pt_area
+        return _solve_o2_reaction_diffusion(network, g_o2, perc, c_o2_gdl, k_rxn)
 
     # Lower bound: uniform c_o2_gdl overestimates consumption, so true sum(r) <= target
     k_lo = min(target_o2_mol_s / (c_o2_gdl * total_eff_pt), max_k_m_per_s)
@@ -381,7 +512,6 @@ def _solve_galvanostatic_o2(
         return c_lo, r_lo, j_lo, res_lo, False
 
     if sum_lo > target_o2_mol_s:
-        # Rare edge case if floating-point rounding pushed sum_lo slightly above target
         k_hi = k_lo
         k_lo = 0.0
     else:
@@ -396,7 +526,6 @@ def _solve_galvanostatic_o2(
                 return c_hi, r_hi, j_hi, res_hi, False
 
         if sum_hi < target_o2_mol_s * (1.0 - 1e-6):
-            # Target exceeds physical O2 supply / kinetic ceiling: return exact limited field
             return c_hi, r_hi, j_hi, res_hi, True
 
     def _residual(k_val: float) -> float:
@@ -406,6 +535,56 @@ def _solve_galvanostatic_o2(
     k_star = float(brentq(_residual, k_lo, k_hi, rtol=1e-9, maxiter=40))
     c_sol, r_sol, j_sol, res_sol = _eval(k_star)
     return c_sol, r_sol, j_sol, res_sol, False
+
+
+def _solve_galvanostatic_bv(
+    network: PorousNetwork,
+    g_o2: np.ndarray,
+    perc: PercolationClassification,
+    c_o2_gdl: float,
+    eff_pt_area: np.ndarray,
+    target_o2_mol_s: float,
+    temperature_k: float,
+    cfg: DynamicPNMConfig,
+    r_local_pore: np.ndarray | None = None,
+    eta_min_v: float = -1.5,
+) -> tuple[np.ndarray, np.ndarray, float, float, float, bool]:
+    """Solve O2-conserving galvanostatic Butler-Volmer cathode overpotential ``eta_c`` [V].
+
+    Finds uniform CL cathode overpotential ``eta_c in [eta_min_v, 0.0]`` such that
+    the exact Kirchhoff O2 network consumption equals ``target_o2_mol_s``. Returns
+    ``(c_o2, r_o2, j_gdl, rel_res, eta_c_v, o2_limited)``.
+    """
+    n_p = network.n_pores
+    total_eff_pt = float(np.sum(eff_pt_area))
+    if target_o2_mol_s <= 0.0:
+        return np.zeros(n_p, dtype=float), np.zeros(n_p, dtype=float), 0.0, 0.0, 0.0, False
+    if total_eff_pt <= 1e-30 or c_o2_gdl <= 1e-30 or not np.any(perc.accessible_mask):
+        return np.zeros(n_p, dtype=float), np.zeros(n_p, dtype=float), 0.0, 0.0, eta_min_v, True
+
+    def _eval_eta(eta_v: float) -> tuple[np.ndarray, np.ndarray, float, float]:
+        k_surf = _bv_intrinsic_surface_rate_m_per_s(eta_v, temperature_k, cfg)
+        if r_local_pore is not None:
+            k_eff = np.asarray(
+                effective_surface_reaction_velocity(k_surf, r_local_pore), dtype=float
+            )
+            k_rxn = k_eff * eff_pt_area
+        else:
+            k_rxn = k_surf * eff_pt_area
+        return _solve_o2_reaction_diffusion(network, g_o2, perc, c_o2_gdl, k_rxn)
+
+    c_lim, r_lim, j_lim, res_lim = _eval_eta(eta_min_v)
+    sum_lim = float(np.sum(r_lim))
+    if sum_lim < target_o2_mol_s * (1.0 - 1e-6):
+        return c_lim, r_lim, j_lim, res_lim, eta_min_v, True
+
+    def _residual(eta_v: float) -> float:
+        _, r_tmp, _, _ = _eval_eta(eta_v)
+        return float(np.sum(r_tmp)) - target_o2_mol_s
+
+    eta_star = float(brentq(_residual, eta_min_v, 0.0, xtol=1e-9, rtol=1e-9, maxiter=60))
+    c_sol, r_sol, j_sol, res_sol = _eval_eta(eta_star)
+    return c_sol, r_sol, j_sol, res_sol, eta_star, False
 
 
 def _step_implicit_vapor_diffusion(
@@ -609,6 +788,7 @@ def _step_local_phase_change(
     dt_s: float,
     temperature_k: float,
     config: DynamicPNMConfig,
+    freeze_gate_override: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Advance per-pore phase-change edges (nv, nl, vl, vi, li) conservatively over ``dt_s``.
 
@@ -624,12 +804,16 @@ def _step_local_phase_change(
     lam_sat = float(ionomer_lambda_sat_huo(temperature_k))
     lam_liq_eq = float(ionomer_lambda_eq_springer(1.0, temperature_k))
     lam_desorb_thresh = min(lam_liq_eq, lam_sat)
-    fg = _eval_nucleation_gates(
-        config.nucleation_mode,
-        temperature_k,
-        t_freeze_pore,
-        config.supercooling_threshold_k,
-    )
+    if freeze_gate_override is not None:
+        fg = np.asarray(freeze_gate_override, dtype=float)
+    else:
+        fg = _eval_nucleation_gates(
+            config.nucleation_mode,
+            temperature_k,
+            t_freeze_pore,
+            config.supercooling_threshold_k,
+            cnt_contact_factor=config.cnt_contact_factor,
+        )
     mg = np.asarray(melting_smooth_gate(temperature_k, t_freeze_pore), dtype=float)
     sz = np.asarray(nucleation_smooth_gate(temperature_k, t_freeze_pore), dtype=float)
     has_ion = n_ion_sites > 0.0
@@ -762,16 +946,23 @@ def run_dynamic_pnm(
             f"Initial temperature {temp_k} K outside guard [{cfg.t_min_guard_k}, {cfg.t_max_guard_k}]."
         )
 
-    # Per-pore ionomer sulfonic-acid site moles [mol_SO3] (mesh-invariant nanopore scaling)
+    # Per-pore wall area & ionomer sulfonic-acid site moles [mol_SO3] (mesh-invariant nanopore scaling)
     delta_ion = network.pore_props["ionomer_thickness_m"]
+    wall_area_raw = network.pore_props.get("pore_wall_area_m2")
+    wall_area_pore = (
+        np.asarray(wall_area_raw, dtype=float)
+        if wall_area_raw is not None
+        else 3.0 * vol / network.pore_radius
+    )
     if "ionomer_volume_m3" in network.pore_props:
         v_ion_pore = np.asarray(network.pore_props["ionomer_volume_m3"], dtype=float)
     else:
-        wall_area = network.pore_props.get("pore_wall_area_m2")
-        if wall_area is None:
-            wall_area = 3.0 * vol / network.pore_radius
-        v_ion_pore = np.asarray(wall_area, dtype=float) * delta_ion
+        v_ion_pore = wall_area_pore * delta_ion
     n_ion_sites = v_ion_pore * (cfg.ionomer_density_kg_per_m3 / cfg.ionomer_ew_kg_per_mol)
+
+    # Stochastic Poisson CNT nucleation state (explicit PRNG seed for reproducibility)
+    rng_nuc = np.random.default_rng(cfg.nucleation_seed)
+    pore_nucleated = np.zeros(n_p, dtype=bool)
 
     # Per-pore equilibrium freezing temperature [K]
     if cfg.use_gibbs_thomson:
@@ -845,6 +1036,9 @@ def run_dynamic_pnm(
         "pt_loss_site_coverage": [],
         "pt_loss_plugged": [],
         "pt_loss_inaccessible": [],
+        "nucleated_pore_fraction": [],
+        "cathode_overpotential_v": [],
+        "cell_voltage_est_v": [],
     }
     snapshots: dict[float, DynamicSnapshot] = {}
     termination: TerminationInfo | None = None
@@ -904,24 +1098,76 @@ def run_dynamic_pnm(
 
         # Local ORR reaction conductance per pore [m^3/s]
         eff_pt_area = pt_area * perc.pore_pt_activity
+        r_local_pore = (
+            _compute_local_o2_resistance_pore(network, s_i, temp_k, cfg)
+            if cfg.use_local_o2_resistance
+            else None
+        )
         o2_limited = False
-        if cfg.reaction_mode == "kinetics":
-            k_rxn = cfg.orr_rate_const_m_per_s * eff_pt_area
-            c_o2, r_o2, j_gdl, o2_res = _solve_o2_reaction_diffusion(
-                network, g_o2, perc, c_o2_gdl, k_rxn
-            )
+        eta_c_curr = float("nan")
+        v_cell_est = float("nan")
+        p_o2_gdl = cfg.y_o2_gdl * (cfg.pressure_pa - p_v_gdl)
+
+        if cfg.kinetics_mode == "linear":
+            if cfg.reaction_mode == "kinetics":
+                if r_local_pore is not None:
+                    k_eff_pore = np.asarray(
+                        effective_surface_reaction_velocity(
+                            cfg.orr_rate_const_m_per_s, r_local_pore
+                        ),
+                        dtype=float,
+                    )
+                    k_rxn = k_eff_pore * eff_pt_area
+                else:
+                    k_rxn = cfg.orr_rate_const_m_per_s * eff_pt_area
+                c_o2, r_o2, j_gdl, o2_res = _solve_o2_reaction_diffusion(
+                    network, g_o2, perc, c_o2_gdl, k_rxn
+                )
+            else:
+                target_o2_mol_s = (cfg.target_current_a_per_m2 * slab_area_m2) / (4.0 * FARADAY)
+                c_o2, r_o2, j_gdl, o2_res, o2_limited = _solve_galvanostatic_o2(
+                    network,
+                    g_o2,
+                    perc,
+                    c_o2_gdl,
+                    eff_pt_area,
+                    target_o2_mol_s,
+                    cfg.max_galvanostatic_k_m_per_s,
+                    r_local_pore=r_local_pore,
+                )
         else:
-            # Galvanostatic: solve exact O2-conserving kinetic multiplier (never rescale r_o2)
-            target_o2_mol_s = (cfg.target_current_a_per_m2 * slab_area_m2) / (4.0 * FARADAY)
-            c_o2, r_o2, j_gdl, o2_res, o2_limited = _solve_galvanostatic_o2(
-                network,
-                g_o2,
-                perc,
-                c_o2_gdl,
-                eff_pt_area,
-                target_o2_mol_s,
-                cfg.max_galvanostatic_k_m_per_s,
+            # Shared Butler-Volmer cathode kinetics from pemfrost.physics.electrochem
+            e_rev_curr = float(
+                reversible_potential_linear_huo(temp_k, cfg.pressure_pa, p_o2_gdl, 1.0)
             )
+            if cfg.reaction_mode == "kinetics":
+                eta_c_curr = float(cfg.cathode_overpotential_v)
+                k_surf = _bv_intrinsic_surface_rate_m_per_s(eta_c_curr, temp_k, cfg)
+                if r_local_pore is not None:
+                    k_eff_pore = np.asarray(
+                        effective_surface_reaction_velocity(k_surf, r_local_pore),
+                        dtype=float,
+                    )
+                    k_rxn = k_eff_pore * eff_pt_area
+                else:
+                    k_rxn = k_surf * eff_pt_area
+                c_o2, r_o2, j_gdl, o2_res = _solve_o2_reaction_diffusion(
+                    network, g_o2, perc, c_o2_gdl, k_rxn
+                )
+            else:
+                target_o2_mol_s = (cfg.target_current_a_per_m2 * slab_area_m2) / (4.0 * FARADAY)
+                c_o2, r_o2, j_gdl, o2_res, eta_c_curr, o2_limited = _solve_galvanostatic_bv(
+                    network,
+                    g_o2,
+                    perc,
+                    c_o2_gdl,
+                    eff_pt_area,
+                    target_o2_mol_s,
+                    temp_k,
+                    cfg,
+                    r_local_pore=r_local_pore,
+                )
+            v_cell_est = e_rev_curr + eta_c_curr
 
         # Independent O2 conservation audit on the exact applied r_o2
         r_o2_total = float(np.sum(r_o2))
@@ -981,6 +1227,14 @@ def run_dynamic_pnm(
         hist["pt_loss_site_coverage"].append(perc.pt_loss_site_coverage)
         hist["pt_loss_plugged"].append(perc.pt_loss_plugged)
         hist["pt_loss_inaccessible"].append(perc.pt_loss_inaccessible)
+        nuc_frac = (
+            float(np.mean(pore_nucleated))
+            if cfg.nucleation_mode == "cnt_stochastic"
+            else float(np.mean(s_i > 1e-6))
+        )
+        hist["nucleated_pore_fraction"].append(nuc_frac)
+        hist["cathode_overpotential_v"].append(eta_c_curr)
+        hist["cell_voltage_est_v"].append(v_cell_est)
 
         if need_snap and tr_res is not None:
             v_gas_snap = vol * np.maximum(1.0 - s_l - s_i, 1e-4)
@@ -1017,6 +1271,23 @@ def run_dynamic_pnm(
                 message=(
                     f"Target current {cfg.target_current_a_per_m2:.1f} A/m^2 exceeded "
                     f"physical O2 transport limit {i_app:.1f} A/m^2."
+                ),
+            )
+            break
+        if (
+            cfg.kinetics_mode == "butler_volmer"
+            and cfg.reaction_mode == "galvanostatic"
+            and math.isfinite(v_cell_est)
+            and v_cell_est < cfg.voltage_cutoff_v
+        ):
+            termination = TerminationInfo(
+                status="event:voltage_cutoff",
+                classification="physical",
+                event_name="voltage_cutoff",
+                time_s=t_curr,
+                message=(
+                    f"Estimated Butler-Volmer cell voltage dropped to {v_cell_est:.4f} V "
+                    f"< {cfg.voltage_cutoff_v:.4f} V."
                 ),
             )
             break
@@ -1084,6 +1355,28 @@ def run_dynamic_pnm(
         vented_liquid_gdl_mol += dv_liq_vent
 
         # Step D: Local 4-phase water exchange (nv, nl, vl, vi, li)
+        fg_override: np.ndarray | None = None
+        if cfg.nucleation_mode == "cnt_stochastic":
+            # Update per-pore discrete Poisson heterogeneous CNT nucleation latch
+            s_l_pre, s_i_pre_nuc, _, _ = _state_saturations(n_l, n_i, temp_k)
+            pore_nucleated |= s_i_pre_nuc > 1e-6
+            pore_nucleated &= ~((temp_k > t_freeze_pore) & (s_i_pre_nuc <= 1e-8))
+            cand = (~pore_nucleated) & (s_l_pre > 1e-6) & (temp_k < t_freeze_pore)
+            if np.any(cand):
+                j_s_cand = np.asarray(
+                    cnt_heterogeneous_nucleation_rate_m2_s(
+                        temp_k,
+                        t_freeze_pore[cand],
+                        contact_factor=cfg.cnt_contact_factor,
+                        j0_m2_s=cfg.cnt_j0_m2_s,
+                    ),
+                    dtype=float,
+                )
+                lam_pois = np.minimum(j_s_cand * wall_area_pore[cand] * dt_step, 700.0)
+                p_nuc = 1.0 - np.exp(-lam_pois)
+                pore_nucleated[cand] = rng_nuc.random(int(np.sum(cand))) < p_nuc
+            fg_override = np.where(pore_nucleated & (temp_k < t_freeze_pore), 1.0, 0.0)
+
         n_n, n_v, n_l, n_i = _step_local_phase_change(
             network,
             n_n,
@@ -1095,6 +1388,7 @@ def run_dynamic_pnm(
             dt_s=dt_step,
             temperature_k=temp_k,
             config=cfg,
+            freeze_gate_override=fg_override,
         )
 
         # Step E: Resolve any pore-volume overflow (e.g. 8.7% freezing expansion) conservatively
@@ -1231,8 +1525,11 @@ def run_dynamic_pnm(
             "rh_gdl": cfg.rh_gdl,
             "lambda_init": cfg.lambda_init,
             "reaction_mode": cfg.reaction_mode,
+            "kinetics_mode": cfg.kinetics_mode,
+            "use_local_o2_resistance": cfg.use_local_o2_resistance,
             "psat_mode": cfg.psat_mode,
             "nucleation_mode": cfg.nucleation_mode,
+            "nucleation_seed": cfg.nucleation_seed,
             "use_gibbs_thomson": cfg.use_gibbs_thomson,
             "tpb_beta_ice": cfg.tpb_beta_ice,
             "tpb_beta_liquid": cfg.tpb_beta_liquid,

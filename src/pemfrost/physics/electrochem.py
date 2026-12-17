@@ -163,6 +163,108 @@ def kinetics_cathode_agglomerate(
     return -4.0 * FARADAY * eff_safe * k_c * c_ion_eq
 
 
+def local_o2_series_resistance(
+    delta_ion_m: Any,
+    delta_ice_m: Any,
+    temperature_k: Any,
+    *,
+    henry_o2_pa_m3_per_mol: float = 3.16e4,
+    d_o2_ion_ref_m2_per_s: float = 8.45e-10,
+    ea_d_ion_j_per_mol: float = 20000.0,
+    t_ref_ion_k: float = 353.15,
+    k_dis_m_per_s: float = 0.02,
+    d_o2_ice_m2_per_s: float = 1.0e-12,
+) -> Any:
+    """Local Pt-surface series O2 transport resistance (Henry + ionomer + ice film) [s/m].
+
+    Combines gas-ionomer Henry partitioning, interfacial dissolution resistance,
+    Fickian diffusion across the thin ionomer binder film, and optional annular
+    solid-ice film diffusion in series on a local Pt-surface basis:
+
+    .. math::
+        H_{\\text{dim}}(T) = \\frac{H_{\\text{O}_2}}{R T}, \\qquad
+        D_{\\text{O}_2,\\text{ion}}(T) = D_{\\text{O}_2,\\text{ion}}^{\\text{ref}}
+        \\exp\\left[-\\frac{E_{a,D}}{R}\\left(\\frac{1}{T} - \\frac{1}{T_{\\text{ref}}}\\right)\\right]
+
+    .. math::
+        R_{\\text{local}} = H_{\\text{dim}}(T)
+        \\left(\\frac{1}{k_{\\text{dis}}} + \\frac{\\delta_{\\text{ion}}}{D_{\\text{O}_2,\\text{ion}}(T)}\\right)
+        + \\frac{\\delta_{\\text{ice}}}{D_{\\text{O}_2,\\text{ice}}}
+
+    Parameters
+    ----------
+    delta_ion_m : float, ndarray, or CasADi expression
+        Local ionomer binder film thickness [m].
+    delta_ice_m : float, ndarray, or CasADi expression
+        Local pore-wall solid-ice film thickness [m] (non-negative).
+    temperature_k : float, ndarray, or CasADi expression
+        Local temperature [K].
+    henry_o2_pa_m3_per_mol : float
+        O2 Henry constant in Nafion ionomer [Pa*m^3/mol]
+        (assumption: 3.16e4 Pa*m^3/mol extrapolated to subzero cold-start).
+    d_o2_ion_ref_m2_per_s : float
+        Reference O2 diffusivity in Nafion at ``t_ref_ion_k`` [m^2/s]
+        (assumption: 8.45e-10 m^2/s from Sun et al. 2005 / Chen et al. 2019).
+    ea_d_ion_j_per_mol : float
+        Arrhenius activation energy for O2 diffusion in ionomer [J/mol]
+        (assumption: 20 kJ/mol tuned to subzero cold-start mobility).
+    t_ref_ion_k : float
+        Reference temperature for ``d_o2_ion_ref_m2_per_s`` [K] (default 353.15 K).
+    k_dis_m_per_s : float
+        Gas-ionomer interfacial O2 dissolution mass-transfer coefficient [m/s]
+        (assumption: 0.02 m/s tuned to Greszler 2012 / Chen 2019 interfacial resistance).
+    d_o2_ice_m2_per_s : float
+        Effective O2 diffusivity through solid ice film [m^2/s]
+        (assumption: 1e-12 m^2/s tuned for cold-start annular ice film resistance).
+
+    Returns
+    -------
+    float, ndarray, or CasADi expression
+        Total local O2 transport resistance :math:`R_{\\text{local}}` [s/m] on a
+        local Pt surface-area basis.
+
+    References
+    ----------
+    T. A. Greszler, D. Caulk, P. Sinha, *J. Electrochem. Soc.* 159 (2012) F831–F840;
+    L. Chen et al., *Chem. Eng. J.* 373 (2019) 123590;
+    Y. Xu et al., *Int. Commun. Heat Mass Transf.* 178 (2026) 111640.
+    """
+    h_dim = henry_o2_pa_m3_per_mol / (R_GAS * temperature_k)
+    d_ion = d_o2_ion_ref_m2_per_s * ops.exp(
+        -(ea_d_ion_j_per_mol / R_GAS) * (1.0 / temperature_k - 1.0 / t_ref_ion_k)
+    )
+    r_int = h_dim / k_dis_m_per_s
+    r_ion = h_dim * ops.maximum(delta_ion_m, 0.0) / d_ion
+    r_ice = ops.maximum(delta_ice_m, 0.0) / d_o2_ice_m2_per_s
+    return r_int + r_ion + r_ice
+
+
+def effective_surface_reaction_velocity(
+    k_surf_m_per_s: Any,
+    r_local_s_per_m: Any,
+) -> Any:
+    """Combine intrinsic Pt surface reaction velocity with local series O2 resistance [m/s].
+
+    .. math::
+        k_{\\text{eff}} = \\frac{k_{\\text{surf}}}{1 + R_{\\text{local}}\\, k_{\\text{surf}}}
+
+    Parameters
+    ----------
+    k_surf_m_per_s : float, ndarray, or CasADi expression
+        Intrinsic first-order Pt surface O2 reaction velocity [m/s] (non-negative).
+    r_local_s_per_m : float, ndarray, or CasADi expression
+        Series local O2 transport resistance [s/m] (non-negative).
+
+    Returns
+    -------
+    float, ndarray, or CasADi expression
+        Effective mass-transfer-limited surface O2 reaction velocity [m/s].
+    """
+    k_pos = ops.maximum(k_surf_m_per_s, 0.0)
+    r_pos = ops.maximum(r_local_s_per_m, 0.0)
+    return k_pos / (1.0 + r_pos * k_pos)
+
+
 # ---------------------------------------------------------------------------
 # Reversible cell potential [V]
 # ---------------------------------------------------------------------------
