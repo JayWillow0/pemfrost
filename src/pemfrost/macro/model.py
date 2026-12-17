@@ -32,12 +32,15 @@ from pemfrost.physics.constants import (
     T_MELT_WATER,
 )
 from pemfrost.physics.electrochem import (
+    ecsa_availability_combined_saturation,
     ecsa_availability_hermite,
     ecsa_availability_percolation_cutoff,
     ecsa_availability_power_law,
 )
 from pemfrost.physics.phase_change import (
     PhaseChangeGraph,
+    melting_smooth_gate,
+    nucleation_smooth_gate,
     resolve_product_water_weights,
 )
 from pemfrost.physics.thermo import molar_enthalpies_water
@@ -81,7 +84,7 @@ class MacroModel:
 
     def __init__(
         self,
-        preset: str | Preset = "huo2019",
+        preset: str | Preset = "standard",
         *,
         overrides: dict[str, Any] | None = None,
         stack: LayerStack | None = None,
@@ -94,7 +97,12 @@ class MacroModel:
             base_preset = base_preset.with_overrides(overrides)
         self.preset: Preset = base_preset
         self.params: ParameterSet = base_preset.params
-        self.stack: LayerStack = stack if stack is not None else LayerStack.default_mea()
+        if stack is not None:
+            self.stack = stack
+        elif base_preset.default_stack_kind == "huo2019":
+            self.stack = LayerStack.huo2019_mea()
+        else:
+            self.stack = LayerStack.default_mea()
         self.protocol: OperatingProtocol = (
             protocol if protocol is not None else ConstantCurrent(1000.0)
         )
@@ -234,7 +242,7 @@ class MacroModel:
                     z0[fs.start + loc] = -0.005
             elif name == "I_load":
                 if self.protocol.mode == "power":
-                    p_req = float(self.protocol.evaluate(0.0))
+                    p_req = float(self.protocol.evaluate(0.0)) * 0.1
                     z0[fs.start] = max(p_req / v_guess, 10.0)
                 else:
                     z0[fs.start] = max(i_est, 10.0)
@@ -270,16 +278,21 @@ class MacroModel:
     def _eval_ecsa(self, s_i: Any, s_l: Any) -> Any:
         val = self.params["electrochem.ecsa_availability"]
         if isinstance(val, str):
-            beta = self.params.get_constant("electrochem.ecsa.beta_ice")
+            beta_ice = self.params.get_constant("electrochem.ecsa.beta_ice")
+            beta_liq = self.params.get_constant("electrochem.ecsa.beta_liquid")
             if val == "power_law":
-                return ecsa_availability_power_law(s_i, s_l, self.params, beta_ice=beta)
+                return ecsa_availability_power_law(
+                    s_i, s_l, self.params, beta_ice=beta_ice, beta_liquid=beta_liq
+                )
+            if val == "combined_saturation":
+                return ecsa_availability_combined_saturation(s_i, s_l, self.params, beta=beta_ice)
             if val == "percolation_cutoff":
                 return ecsa_availability_percolation_cutoff(
                     s_i,
                     s_l,
                     self.params,
                     s_i_crit=self.params.get_constant("electrochem.ecsa.s_i_crit"),
-                    beta_ice=beta,
+                    beta_ice=beta_ice,
                 )
             if val == "hermite":
                 return ecsa_availability_hermite(s_i, s_l, self.params)
@@ -679,6 +692,7 @@ class MacroModel:
         s_phase_i: list[Any] = [0.0] * n_cells
         q_latent: list[Any] = [0.0] * n_cells
 
+        gate_width_k = p.get_constant("phase.nucleation.gate_width_k")
         for j in range(n_cells):
             kind_j = s.cell_kinds[j]
             if kind_j in ("GDL", "MPL", "CL", "MEM"):
@@ -689,9 +703,12 @@ class MacroModel:
                     p,
                 )
                 fg_j = self._eval_nucleation_gate(T_cell[j], t_f_j)
+                mg_j = melting_smooth_gate(T_cell[j], t_f_j, gate_width_k=gate_width_k)
+                sz_j = nucleation_smooth_gate(T_cell[j], t_f_j, gate_width_k=gate_width_k)
                 cell_state = {
                     **k_rates,
                     "T": T_cell[j],
+                    "t_freeze": t_f_j,
                     "eps": float(s.porosity[j]),
                     "eps_gas": eps_gas[j],
                     "s_l": s_l[j],
@@ -705,6 +722,8 @@ class MacroModel:
                     "lam_sat": lam_sat[j],
                     "c_ion_site": c_ion_site[j],
                     "freeze_gate": fg_j,
+                    "melt_gate": mg_j,
+                    "subzero_gate": sz_j,
                     "q_n": q_n[j],
                     "q_f": q_f[j],
                     "q_v": q_v[j],

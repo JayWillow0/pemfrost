@@ -9,6 +9,9 @@ from pemfrost.presets.macro_presets import (
     preset_huo2019,
     preset_huo2019_calibrated,
     preset_huo2019_literal,
+    preset_standard,
+    preset_standard_calibrated,
+    preset_standard_literal,
     preset_tajiri2007_supercooled,
 )
 from pemfrost.presets.schema import build_default_specs
@@ -21,5 +24,8 @@ __all__ = [
     "preset_huo2019",
     "preset_huo2019_calibrated",
     "preset_huo2019_literal",
+    "preset_standard",
+    "preset_standard_calibrated",
+    "preset_standard_literal",
     "preset_tajiri2007_supercooled",
 ]

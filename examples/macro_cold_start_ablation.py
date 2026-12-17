@@ -9,7 +9,13 @@ from pemfrost.macro import MacroModel, solve_macro
 
 def main() -> None:
     print("1. Pre-integration smoothness & conservation lint:")
-    for preset_name in ("huo2019", "huo2019_literal", "tajiri2007_supercooled"):
+    for preset_name in (
+        "standard",
+        "standard_literal",
+        "huo2019",
+        "huo2019_literal",
+        "tajiri2007_supercooled",
+    ):
         rep = lint_model(MacroModel(preset_name))
         print(
             f"   {preset_name:24s} -> ok={rep.ok}, is_smooth={rep.is_smooth}, "

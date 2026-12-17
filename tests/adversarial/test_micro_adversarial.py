@@ -135,3 +135,84 @@ def test_bypass_partially_filled_sealed_domain_freezing_exact_mass_and_volume() 
     # Some ice DID form using the 4% free volume, and the rest stayed liquid
     assert float(np.mean(frz.s_i_pore)) > 0.3
     assert float(np.mean(frz.s_l_pore)) > 0.3
+
+
+def test_mesh_invariant_pt_area_and_ionomer_volume_scaling_and_bypasses() -> None:
+    """Physical Pt area and CL ionomer volume remain invariant across pore-count refinement."""
+    from pemfrost.core.exceptions import ParameterError
+    from pemfrost.micro import (
+        DynamicPNMConfig,
+        MicroLayerSpec,
+        generate_network,
+        run_dynamic_pnm,
+    )
+
+    pt_per_geo: list[float] = []
+    ion_fracs: list[float] = []
+    for n_p in (250, 600, 1400):
+        net = build_cl_standard(n_pores=n_p, seed=17)
+        a_geo = net.domain_size_m[0] * net.domain_size_m[1]
+        v_bulk = a_geo * net.domain_size_m[2]
+        pt_per_geo.append(float(np.sum(net.pore_props["pt_area_m2"])) / a_geo)
+        ion_fracs.append(float(np.sum(net.pore_props["ionomer_volume_m3"])) / v_bulk)
+
+    # Pt/A_geo must be realistic (~60-130) and strictly mesh-invariant (no N^(1/3) drift)
+    assert all(50.0 <= r <= 150.0 for r in pt_per_geo)
+    assert max(pt_per_geo) / min(pt_per_geo) < 1.15
+    # Target CL ionomer volume fraction (0.23) must be matched identically across all N
+    np.testing.assert_allclose(ion_fracs, 0.23, rtol=1e-12)
+
+    # Bypass 1: ionomer_volume_fraction=None still uses multiplicity-scaled 3*V/r (mesh-invariant)
+    v_frac_film: list[float] = []
+    for n_p in (250, 1000):
+        spec = MicroLayerSpec(
+            name="CL",
+            thickness_m=10.0e-6,
+            n_pores=n_p,
+            target_porosity=0.40,
+            ionomer_volume_fraction=None,
+        )
+        net_f = generate_network([spec], seed=21)
+        v_bulk = net_f.domain_size_m[0] * net_f.domain_size_m[1] * net_f.domain_size_m[2]
+        v_frac_film.append(float(np.sum(net_f.pore_props["ionomer_volume_m3"])) / v_bulk)
+    assert max(v_frac_film) / min(v_frac_film) < 1.15
+
+    # Bypass 2: hand-built network omitting ionomer_volume_m3 falls back cleanly in dynamic PNM
+    net_full = build_cl_standard(n_pores=120, seed=29)
+    stripped_props = {
+        k: v.copy()
+        for k, v in net_full.pore_props.items()
+        if k not in ("ionomer_volume_m3", "pore_wall_area_m2")
+    }
+    net_stripped = PorousNetwork(
+        pore_coords=net_full.pore_coords,
+        pore_radius=net_full.pore_radius,
+        pore_volume=net_full.pore_volume,
+        throat_conns=net_full.throat_conns,
+        throat_radius=net_full.throat_radius,
+        throat_length=net_full.throat_length,
+        region_id=net_full.region_id,
+        region_names=net_full.region_names,
+        boundary_labels=net_full.boundary_labels,
+        domain_size_m=net_full.domain_size_m,
+        pore_props=stripped_props,
+        throat_props=net_full.throat_props,
+        seed=net_full.seed,
+        metadata=net_full.metadata,
+    )
+    res_strip = run_dynamic_pnm(
+        net_stripped,
+        DynamicPNMConfig(t_end_s=2.0, dt_s=0.5, temperature_k=263.15),
+    )
+    assert res_strip.budget.water_rel_residual < 1e-12
+
+    # Bypass 3: unphysical ionomer_volume_fraction (> 1 - porosity or negative) raises ParameterError
+    for bad_frac in (-0.05, 0.65):
+        with pytest.raises(ParameterError):
+            MicroLayerSpec(
+                name="CL",
+                thickness_m=10.0e-6,
+                n_pores=100,
+                target_porosity=0.40,
+                ionomer_volume_fraction=bad_frac,
+            )

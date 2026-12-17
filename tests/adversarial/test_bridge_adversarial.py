@@ -137,3 +137,55 @@ def test_bridge_import_does_not_eagerly_import_optional_deps() -> None:
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_pnm_poiseuille_k_rl_and_rev_metadata_bypasses(tmp_path) -> None:
+    """PNM-derived k_rl exhibits percolation threshold, differs from Corey s^3, and preserves metadata."""
+    from pemfrost.bridge import homogenize_effective_properties
+    from pemfrost.micro import build_cl_mpl_composite, build_cl_standard, run_mode_a_sweep
+
+    # Single-layer CL -> rev_scope == "homogeneous_single_layer"
+    net_cl = build_cl_standard(n_pores=160, seed=42)
+    sweep_cl = run_mode_a_sweep(
+        net_cl,
+        sat_levels=(0.0, 0.25, 0.5, 0.75),
+        compute_in_plane=False,
+        save_snapshots=False,
+    )
+    tbl_pnm = homogenize_effective_properties(
+        sweep_cl, n_grid=11, n_pc_grid=21, k_rl_method="pnm_poiseuille"
+    )
+    tbl_corey = homogenize_effective_properties(
+        sweep_cl, n_grid=11, n_pc_grid=21, k_rl_method="corey_analytic"
+    )
+
+    assert tbl_pnm.metadata["k_rl_method"] == "pnm_poiseuille"
+    assert tbl_pnm.metadata["rev_scope"] == "homogeneous_single_layer"
+    assert tbl_corey.metadata["k_rl_method"] == "corey_analytic"
+    # PNM k_rl must be monotone in [0, 1], vanish at s=0, reach 1 at s=1, and differ from s^3
+    assert np.all(np.diff(tbl_pnm.k_rl_mean) >= -1e-12)
+    assert tbl_pnm.k_rl_mean[0] == pytest.approx(0.0)
+    assert tbl_pnm.k_rl_mean[-1] == pytest.approx(1.0)
+    assert not np.allclose(tbl_pnm.k_rl_mean, tbl_corey.k_rl_mean, atol=1e-2)
+    # Percolation threshold: k_rl is strictly zero at low saturation before spanning breakthrough
+    assert tbl_pnm.k_rl_mean[1] == pytest.approx(0.0)
+
+    # Bypass 1: multi-layer CL+MPL composite must record rev_scope == "full_slab_effective"
+    net_comp = build_cl_mpl_composite(n_pores_cl=140, n_pores_mpl=180, seed=43)
+    sweep_comp = run_mode_a_sweep(
+        net_comp, sat_levels=(0.0, 0.3, 0.6), compute_in_plane=False, save_snapshots=False
+    )
+    tbl_comp = homogenize_effective_properties(sweep_comp, n_grid=9, n_pc_grid=15)
+    assert tbl_comp.metadata["rev_scope"] == "full_slab_effective"
+    assert tbl_comp.metadata["k_rl_method"] == "pnm_poiseuille"
+
+    # Bypass 2: JSON persistence preserves k_rl_method, rev_scope, and exact k_rl_mean array
+    out = tbl_pnm.save(tmp_path / "pnm_krl.json")
+    reloaded = EffectivePropertyTable.load(out)
+    assert reloaded.metadata["k_rl_method"] == "pnm_poiseuille"
+    assert reloaded.metadata["rev_scope"] == "homogeneous_single_layer"
+    np.testing.assert_array_equal(reloaded.k_rl_mean, tbl_pnm.k_rl_mean)
+
+    # Bypass 3: unknown k_rl_method must raise ParameterError (no silent Corey fallback)
+    with pytest.raises(ParameterError, match="k_rl_method"):
+        homogenize_effective_properties(sweep_cl, k_rl_method="bogus_method")  # type: ignore[arg-type]

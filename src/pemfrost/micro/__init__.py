@@ -7,6 +7,7 @@ from pemfrost.micro.capillary import (
     InvasionPercolationResult,
     capillary_entry_purcell,
     capillary_entry_washburn,
+    compute_liquid_relative_permeability,
     resolve_capillary_entry,
     run_invasion_percolation,
 )
@@ -97,6 +98,7 @@ __all__ = [
     "capillary_entry_purcell",
     "capillary_entry_washburn",
     "compute_effective_o2_diffusivity",
+    "compute_liquid_relative_permeability",
     "evaluate_ice_growth_rule",
     "evaluate_throat_conductance",
     "export_vtp",

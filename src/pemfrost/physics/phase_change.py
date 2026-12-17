@@ -113,6 +113,36 @@ def nucleation_smooth_gate(
     return ops.smooth_step(t_freeze_k - temperature_k, gate_width_k)
 
 
+def melting_smooth_gate(
+    temperature_k: Any,
+    t_freeze_k: Any = T_MELT_WATER,
+    params: Any = None,
+    *,
+    gate_width_k: float = 0.05,
+) -> Any:
+    """C2 thermodynamic melting gate transitioning from 0 (``T <= T_f``) to 1 (``T >= T_f + w``).
+
+    Thermodynamic melting of existing ice depends strictly on equilibrium
+    superheating ``T - T_f > 0`` and is independent of any primary freezing
+    nucleation barrier (supercooling threshold or heterogeneous CNT barrier).
+
+    Parameters
+    ----------
+    temperature_k : float, ndarray, or CasADi expression
+        Local temperature [K].
+    t_freeze_k : float, ndarray, or CasADi expression
+        Equilibrium melting/freezing temperature [K].
+    gate_width_k : float
+        Transition band width [K] (default 0.05 K).
+
+    Returns
+    -------
+    float, ndarray, or CasADi expression
+        Dimensionless melting gate in ``[0, 1]`` (identically 0 for ``T <= T_f``).
+    """
+    return ops.smooth_step(temperature_k - t_freeze_k, gate_width_k)
+
+
 @register_correlation("phase.nucleation_model", "supercooling_trigger")
 def nucleation_supercooling_trigger(
     temperature_k: Any,
@@ -256,18 +286,43 @@ def _default_rate_nl(state: Mapping[str, Any], params: Any) -> Any:
     return ops.smooth_donor(raw_fwd - raw_rev, q_n, q_l, ref=100.0, rel_eps=1e-6)
 
 
+def _resolve_melt_gate(state: Mapping[str, Any]) -> Any:
+    """Return thermodynamic melting gate (0 for ``T <= T_f``), decoupled from nucleation barrier."""
+    if "melt_gate" in state:
+        return state["melt_gate"]
+    t_f = state.get("t_freeze", T_MELT_WATER)
+    return melting_smooth_gate(state["T"], t_f)
+
+
+def _resolve_subzero_gate(state: Mapping[str, Any]) -> Any:
+    """Return equilibrium sub-freezing gate (1 for ``T < T_f``, 0 for ``T >= T_f``)."""
+    if "subzero_gate" in state:
+        return state["subzero_gate"]
+    t_f = state.get("t_freeze", T_MELT_WATER)
+    return nucleation_smooth_gate(state["T"], t_f)
+
+
 def _default_rate_nf(state: Mapping[str, Any], params: Any) -> Any:
-    """Ionomer water ``n`` <-> frozen membrane water ``f`` (CL & MEM) [mol/(m^3*s)]."""
+    """Ionomer water ``n`` <-> frozen membrane water ``f`` (CL & MEM) [mol/(m^3*s)].
+
+    Primary freezing in ice-free ionomer is gated by ``freeze_gate`` (nucleation
+    model); once frozen membrane water is present, further freezing proceeds
+    thermodynamically whenever ``T < T_f``. Melting is governed strictly by
+    ``melt_gate`` (``T > T_f``) so existing frozen water stays stable below ``T_f``.
+    """
     k_nf_freeze = state["k_nf_freeze"]
     k_nf_melt = state["k_nf_melt"]
     c_ion_site = state["c_ion_site"]
     lam = state["lam"]
     lam_sat = state["lam_sat"]
     freeze_gate = state["freeze_gate"]
-    melt_gate = 1.0 - freeze_gate
+    melt_gate = _resolve_melt_gate(state)
+    subzero_gate = _resolve_subzero_gate(state)
     q_n = state["q_n"]
     q_f = state["q_f"]
-    r_freeze = freeze_gate * k_nf_freeze * c_ion_site * ops.maximum(lam - lam_sat, 0.0)
+    seeded = ops.smooth_step(q_f, 1.0)
+    eff_freeze = freeze_gate + (1.0 - freeze_gate) * subzero_gate * seeded
+    r_freeze = eff_freeze * k_nf_freeze * c_ion_site * ops.maximum(lam - lam_sat, 0.0)
     r_melt = melt_gate * k_nf_melt * q_f
     return ops.smooth_donor(r_freeze - r_melt, q_n, q_f, ref=100.0, rel_eps=1e-6)
 
@@ -290,7 +345,11 @@ def _default_rate_vl(state: Mapping[str, Any], params: Any) -> Any:
 
 
 def _default_rate_vi(state: Mapping[str, Any], params: Any) -> Any:
-    """Pore vapor ``v`` <-> pore ice ``i`` desublimation/sublimation [mol/(m^3*s)]."""
+    """Pore vapor ``v`` <-> pore ice ``i`` desublimation/sublimation [mol/(m^3*s)].
+
+    In ice-free pores, desublimation is gated by ``freeze_gate``; once ice is
+    present (``s_i > 0``), vapor deposits thermodynamically at any ``T < T_f``.
+    """
     k_desub = state["k_vi_desub"]
     k_sub = state["k_vi_sub"]
     p_v = state["p_v"]
@@ -299,23 +358,37 @@ def _default_rate_vi(state: Mapping[str, Any], params: Any) -> Any:
     eps_gas = state["eps_gas"]
     s_i = state["s_i"]
     freeze_gate = state["freeze_gate"]
+    subzero_gate = _resolve_subzero_gate(state)
     q_v = state["q_v"]
     q_i = state["q_i"]
     dp = p_v - p_sat_i
-    r_desub = freeze_gate * k_desub * eps_gas * ops.maximum(dp, 0.0) / (R_GAS * t)
+    seeded = ops.smooth_step(s_i, 1e-3)
+    eff_desub = freeze_gate + (1.0 - freeze_gate) * subzero_gate * seeded
+    r_desub = eff_desub * k_desub * eps_gas * ops.maximum(dp, 0.0) / (R_GAS * t)
     r_sub = k_sub * state["eps"] * s_i * ops.maximum(-dp, 0.0) / (R_GAS * t)
     return ops.smooth_donor(r_desub - r_sub, q_v, q_i, ref=10.0, rel_eps=1e-6)
 
 
 def _default_rate_li(state: Mapping[str, Any], params: Any) -> Any:
-    """Pore liquid ``l`` <-> pore ice ``i`` freezing/melting [mol/(m^3*s)]."""
+    """Pore liquid ``l`` <-> pore ice ``i`` freezing/melting [mol/(m^3*s)].
+
+    Primary freezing in ice-free pores is gated by ``freeze_gate``; when ice
+    already exists (``s_i > 0``), crystal growth proceeds thermodynamically for
+    ``T < T_f``. Melting is governed strictly by ``melt_gate`` (``T > T_f``),
+    preventing unphysical melting of existing ice inside metastable supercooled
+    temperature bands.
+    """
     k_freeze = state["k_li_freeze"]
     k_melt = state["k_li_melt"]
     freeze_gate = state["freeze_gate"]
-    melt_gate = 1.0 - freeze_gate
+    melt_gate = _resolve_melt_gate(state)
+    subzero_gate = _resolve_subzero_gate(state)
+    s_i = state["s_i"]
     q_l = state["q_l"]
     q_i = state["q_i"]
-    r_freeze = freeze_gate * k_freeze * q_l
+    seeded = ops.smooth_step(s_i, 1e-3)
+    eff_freeze = freeze_gate + (1.0 - freeze_gate) * subzero_gate * seeded
+    r_freeze = eff_freeze * k_freeze * q_l
     r_melt = melt_gate * k_melt * q_i
     return ops.smooth_donor(r_freeze - r_melt, q_l, q_i, ref=100.0, rel_eps=1e-6)
 

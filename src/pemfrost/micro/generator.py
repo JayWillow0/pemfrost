@@ -156,6 +156,7 @@ class MicroLayerSpec:
     # CL electrochemistry / ionomer attributes (zero in MPL)
     is_catalyst_layer: bool = True
     ionomer_thickness_m: float = 5.0e-9
+    ionomer_volume_fraction: float | None = 0.23
     pt_coverage_fraction: float = 0.45
     # Optional through-plane MPL cracks
     crack_fraction: float = 0.0
@@ -172,6 +173,13 @@ class MicroLayerSpec:
             raise ParameterError(f"n_pores must be >= 8, got {self.n_pores}.")
         if self.mean_coordination < 2.0:
             raise ParameterError("mean_coordination must be >= 2.0.")
+        if self.ionomer_volume_fraction is not None and not (
+            0.0 <= self.ionomer_volume_fraction <= min(0.85, 1.0 - self.target_porosity)
+        ):
+            raise ParameterError(
+                "ionomer_volume_fraction must be in [0, min(0.85, 1 - target_porosity)], "
+                f"got {self.ionomer_volume_fraction} with target_porosity={self.target_porosity}."
+            )
         lo, hi = self.throat_aspect_range
         if not (0.05 <= lo <= hi <= 1.0):
             raise ParameterError(
@@ -266,6 +274,8 @@ def generate_network(
     region_parts: list[np.ndarray] = []
     theta_parts: list[np.ndarray] = []
     ionomer_parts: list[np.ndarray] = []
+    ionomer_vol_parts: list[np.ndarray] = []
+    wall_area_parts: list[np.ndarray] = []
     pt_area_parts: list[np.ndarray] = []
     crack_pore_parts: list[np.ndarray] = []
     area_mult_parts: list[np.ndarray] = []
@@ -308,13 +318,23 @@ def generate_network(
         reg_l = np.full(n, rid, dtype=np.int64)
         theta_l = spec.wettability.sample_rad(coords_l, r_l, reg_l, rng)
 
+        # Physical nanopore wall surface area: each computational pore represents
+        # m = vol_scale parallel spherical nanopores of radius r_l, so total
+        # physical wall area is m * 4*pi*r_l^2 = 3 * vol_l / r_l. This ensures
+        # Pt active area and ionomer volume are strictly invariant to pore count N.
+        wall_area_l = 3.0 * vol_l / r_l
+
         if spec.is_catalyst_layer:
             ion_l = np.full(n, spec.ionomer_thickness_m, dtype=float)
-            # Active Pt surface area proportional to effective spherical pore surface area
-            r_vol_eq = np.cbrt((3.0 / (4.0 * math.pi)) * vol_l)
-            pt_l = spec.pt_coverage_fraction * 4.0 * math.pi * (r_vol_eq**2)
+            pt_l = spec.pt_coverage_fraction * wall_area_l
+            if spec.ionomer_volume_fraction is not None and spec.ionomer_volume_fraction > 0.0:
+                target_ion_vol = spec.ionomer_volume_fraction * layer_bulk_vol
+                v_ion_l = target_ion_vol * (wall_area_l / float(np.sum(wall_area_l)))
+            else:
+                v_ion_l = wall_area_l * spec.ionomer_thickness_m
         else:
             ion_l = np.zeros(n, dtype=float)
+            v_ion_l = np.zeros(n, dtype=float)
             pt_l = np.zeros(n, dtype=float)
 
         coord_parts.append(coords_l)
@@ -323,6 +343,8 @@ def generate_network(
         region_parts.append(reg_l)
         theta_parts.append(theta_l)
         ionomer_parts.append(ion_l)
+        ionomer_vol_parts.append(v_ion_l)
+        wall_area_parts.append(wall_area_l)
         pt_area_parts.append(pt_l)
         crack_pore_parts.append(is_crack_l)
         area_mult_parts.append(area_mult_l)
@@ -337,6 +359,8 @@ def generate_network(
     region_id = np.concatenate(region_parts)
     pore_theta = np.concatenate(theta_parts)
     pore_ionomer = np.concatenate(ionomer_parts)
+    pore_ionomer_vol = np.concatenate(ionomer_vol_parts)
+    pore_wall_area = np.concatenate(wall_area_parts)
     pore_pt_area = np.concatenate(pt_area_parts)
     pore_is_crack = np.concatenate(crack_pore_parts)
     pore_area_mult = np.concatenate(area_mult_parts)
@@ -420,6 +444,8 @@ def generate_network(
         pore_props={
             "contact_angle_rad": pore_theta,
             "ionomer_thickness_m": pore_ionomer,
+            "ionomer_volume_m3": pore_ionomer_vol,
+            "pore_wall_area_m2": pore_wall_area,
             "pt_area_m2": pore_pt_area,
             "is_crack": pore_is_crack,
         },

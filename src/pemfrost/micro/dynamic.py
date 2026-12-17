@@ -27,9 +27,11 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
+from scipy.optimize import brentq
 from scipy.sparse import coo_matrix, diags
 from scipy.sparse.linalg import splu, spsolve
 
+from pemfrost.core import ops
 from pemfrost.core.exceptions import ConservationError, ParameterError
 from pemfrost.core.manifest import RunManifest, TerminationInfo, array_sha256
 from pemfrost.micro.capillary import CapillaryEntryCallable, resolve_capillary_entry
@@ -52,6 +54,7 @@ from pemfrost.micro.transport import (
 from pemfrost.physics.constants import FARADAY, M_H2O, P_ATM, R_GAS, T_MELT_WATER
 from pemfrost.physics.phase_change import (
     freeze_temperature_gibbs_thomson,
+    melting_smooth_gate,
     nucleation_cnt_heterogeneous,
     nucleation_smooth_gate,
     nucleation_supercooling_trigger,
@@ -93,7 +96,11 @@ class DynamicPNMConfig:
     # Reaction control
     reaction_mode: ReactionControlMode = "kinetics"
     target_current_a_per_m2: float = 1000.0
-    orr_rate_const_m_per_s: float = 1.8e-4  # effective surface O2 reaction velocity [m/s]
+    orr_rate_const_m_per_s: float = 4.0e-6  # effective surface O2 reaction velocity [m/s]
+    max_galvanostatic_k_m_per_s: float = (
+        10.0  # physical ceiling on galvanostatic surface rate [m/s]
+    )
+    stop_on_o2_limit: bool = True
     product_water_weights: tuple[float, float, float] = (1.0, 0.0, 0.0)
     # Phase change & freezing physics
     psat_mode: PsatMode = "murphy_koop"
@@ -338,6 +345,69 @@ def _solve_o2_reaction_diffusion(
     return c_o2, r_o2, j_gdl_total, rel_res
 
 
+def _solve_galvanostatic_o2(
+    network: PorousNetwork,
+    g_o2: np.ndarray,
+    perc: PercolationClassification,
+    c_o2_gdl: float,
+    eff_pt_area: np.ndarray,
+    target_o2_mol_s: float,
+    max_k_m_per_s: float,
+) -> tuple[np.ndarray, np.ndarray, float, float, bool]:
+    """Solve O2-conserving galvanostatic reaction-diffusion for a scalar rate multiplier.
+
+    Finds ``k_scale in [0, max_k_m_per_s]`` such that the coupled Kirchhoff
+    network balance ``sum_q g_pq (c_p - c_q) + k_scale * A_Pt,p * c_p = 0``
+    satisfies ``sum(r_o2) == target_o2_mol_s`` without post-solve rescaling.
+    When ``target_o2_mol_s`` exceeds the physical O2 transport/kinetic supply
+    limit at ``max_k_m_per_s``, returns the exact supply-limited solution with
+    ``o2_limited=True``.
+    """
+    n_p = network.n_pores
+    total_eff_pt = float(np.sum(eff_pt_area))
+    if target_o2_mol_s <= 0.0:
+        return np.zeros(n_p, dtype=float), np.zeros(n_p, dtype=float), 0.0, 0.0, False
+    if total_eff_pt <= 1e-30 or c_o2_gdl <= 1e-30 or not np.any(perc.accessible_mask):
+        return np.zeros(n_p, dtype=float), np.zeros(n_p, dtype=float), 0.0, 0.0, True
+
+    def _eval(k_val: float) -> tuple[np.ndarray, np.ndarray, float, float]:
+        return _solve_o2_reaction_diffusion(network, g_o2, perc, c_o2_gdl, k_val * eff_pt_area)
+
+    # Lower bound: uniform c_o2_gdl overestimates consumption, so true sum(r) <= target
+    k_lo = min(target_o2_mol_s / (c_o2_gdl * total_eff_pt), max_k_m_per_s)
+    c_lo, r_lo, j_lo, res_lo = _eval(k_lo)
+    sum_lo = float(np.sum(r_lo))
+    if abs(sum_lo - target_o2_mol_s) <= 1e-9 * target_o2_mol_s:
+        return c_lo, r_lo, j_lo, res_lo, False
+
+    if sum_lo > target_o2_mol_s:
+        # Rare edge case if floating-point rounding pushed sum_lo slightly above target
+        k_hi = k_lo
+        k_lo = 0.0
+    else:
+        k_hi = k_lo
+        sum_hi = sum_lo
+        while sum_hi < target_o2_mol_s and k_hi < max_k_m_per_s:
+            k_lo = k_hi
+            k_hi = min(k_hi * 2.0, max_k_m_per_s)
+            c_hi, r_hi, j_hi, res_hi = _eval(k_hi)
+            sum_hi = float(np.sum(r_hi))
+            if abs(sum_hi - target_o2_mol_s) <= 1e-9 * target_o2_mol_s:
+                return c_hi, r_hi, j_hi, res_hi, False
+
+        if sum_hi < target_o2_mol_s * (1.0 - 1e-6):
+            # Target exceeds physical O2 supply / kinetic ceiling: return exact limited field
+            return c_hi, r_hi, j_hi, res_hi, True
+
+    def _residual(k_val: float) -> float:
+        _, r_tmp, _, _ = _eval(k_val)
+        return float(np.sum(r_tmp)) - target_o2_mol_s
+
+    k_star = float(brentq(_residual, k_lo, k_hi, rtol=1e-9, maxiter=40))
+    c_sol, r_sol, j_sol, res_sol = _eval(k_star)
+    return c_sol, r_sol, j_sol, res_sol, False
+
+
 def _step_implicit_vapor_diffusion(
     network: PorousNetwork,
     n_v: np.ndarray,
@@ -560,7 +630,8 @@ def _step_local_phase_change(
         t_freeze_pore,
         config.supercooling_threshold_k,
     )
-    mg = 1.0 - fg
+    mg = np.asarray(melting_smooth_gate(temperature_k, t_freeze_pore), dtype=float)
+    sz = np.asarray(nucleation_smooth_gate(temperature_k, t_freeze_pore), dtype=float)
     has_ion = n_ion_sites > 0.0
 
     nn = n_n.copy()
@@ -574,6 +645,9 @@ def _step_local_phase_change(
         s_i = np.clip((ni / c_i_mol) / vol, 0.0, 1.0)
         v_gas = vol * np.maximum(1.0 - s_l - s_i, 1e-4)
         p_v = (nv / v_gas) * (R_GAS * temperature_k)
+        # Ice-seeded freezing/desublimation proceeds thermodynamically below T_f
+        ice_seeded = np.asarray(ops.smooth_step(s_i, 1e-3), dtype=float)
+        eff_fg = fg + (1.0 - fg) * sz * ice_seeded
 
         # 1. Ionomer <-> vapor (nv) and ionomer <-> liquid (nl) in CL pores
         if np.any(has_ion):
@@ -625,7 +699,7 @@ def _step_local_phase_change(
         # 3. Vapor <-> ice (vi)
         dp_vi = p_v - p_sat_i
         r_desub = (
-            fg
+            eff_fg
             * config.k_vi_per_s
             * v_gas
             * np.maximum(dp_vi, 0.0)
@@ -645,7 +719,7 @@ def _step_local_phase_change(
         ni += dn_vi
 
         # 4. Supercooled liquid <-> ice (li)
-        r_frz = fg * config.k_li_freeze_per_s * nl * sub_dt
+        r_frz = eff_fg * config.k_li_freeze_per_s * nl * sub_dt
         r_mlt = mg * config.k_li_melt_per_s * ni * sub_dt
         dn_li = np.minimum(r_frz, nl) - np.minimum(r_mlt, ni)
         nl -= dn_li
@@ -688,11 +762,15 @@ def run_dynamic_pnm(
             f"Initial temperature {temp_k} K outside guard [{cfg.t_min_guard_k}, {cfg.t_max_guard_k}]."
         )
 
-    # Per-pore ionomer sulfonic-acid site moles [mol_SO3]
+    # Per-pore ionomer sulfonic-acid site moles [mol_SO3] (mesh-invariant nanopore scaling)
     delta_ion = network.pore_props["ionomer_thickness_m"]
-    r_vol_eq = np.cbrt((3.0 / (4.0 * math.pi)) * vol)
-    pore_wall_area = 4.0 * math.pi * (r_vol_eq**2)
-    v_ion_pore = pore_wall_area * delta_ion
+    if "ionomer_volume_m3" in network.pore_props:
+        v_ion_pore = np.asarray(network.pore_props["ionomer_volume_m3"], dtype=float)
+    else:
+        wall_area = network.pore_props.get("pore_wall_area_m2")
+        if wall_area is None:
+            wall_area = 3.0 * vol / network.pore_radius
+        v_ion_pore = np.asarray(wall_area, dtype=float) * delta_ion
     n_ion_sites = v_ion_pore * (cfg.ionomer_density_kg_per_m3 / cfg.ionomer_ew_kg_per_mol)
 
     # Per-pore equilibrium freezing temperature [K]
@@ -826,32 +904,36 @@ def run_dynamic_pnm(
 
         # Local ORR reaction conductance per pore [m^3/s]
         eff_pt_area = pt_area * perc.pore_pt_activity
+        o2_limited = False
         if cfg.reaction_mode == "kinetics":
             k_rxn = cfg.orr_rate_const_m_per_s * eff_pt_area
-            c_o2, r_o2, _j_gdl, o2_res = _solve_o2_reaction_diffusion(
+            c_o2, r_o2, j_gdl, o2_res = _solve_o2_reaction_diffusion(
                 network, g_o2, perc, c_o2_gdl, k_rxn
             )
-            max_o2_flux_res = max(max_o2_flux_res, o2_res)
         else:
-            # Galvanostatic: solve O2 transport with kinetics scaled to match target current
-            total_eff_pt = float(np.sum(eff_pt_area))
-            if total_eff_pt > 1e-30:
-                k_est = (
-                    (cfg.target_current_a_per_m2 * slab_area_m2)
-                    / (4.0 * FARADAY * max(c_o2_gdl, 1e-12) * total_eff_pt)
-                ) * eff_pt_area
-                c_o2, r_o2_raw, _j_gdl, o2_res = _solve_o2_reaction_diffusion(
-                    network, g_o2, perc, c_o2_gdl, k_est
-                )
-                max_o2_flux_res = max(max_o2_flux_res, o2_res)
-                raw_sum = float(np.sum(r_o2_raw))
-                target_o2_mol_s = (cfg.target_current_a_per_m2 * slab_area_m2) / (4.0 * FARADAY)
-                r_o2 = r_o2_raw * (target_o2_mol_s / raw_sum) if raw_sum > 1e-30 else np.zeros(n_p)
-            else:
-                c_o2 = np.zeros(n_p, dtype=float)
-                r_o2 = np.zeros(n_p, dtype=float)
+            # Galvanostatic: solve exact O2-conserving kinetic multiplier (never rescale r_o2)
+            target_o2_mol_s = (cfg.target_current_a_per_m2 * slab_area_m2) / (4.0 * FARADAY)
+            c_o2, r_o2, j_gdl, o2_res, o2_limited = _solve_galvanostatic_o2(
+                network,
+                g_o2,
+                perc,
+                c_o2_gdl,
+                eff_pt_area,
+                target_o2_mol_s,
+                cfg.max_galvanostatic_k_m_per_s,
+            )
 
-        i_app = float(np.sum(r_o2)) * (4.0 * FARADAY) / slab_area_m2
+        # Independent O2 conservation audit on the exact applied r_o2
+        r_o2_total = float(np.sum(r_o2))
+        applied_o2_res = abs(j_gdl - r_o2_total) / max(abs(j_gdl), abs(r_o2_total), 1e-30)
+        if applied_o2_res > 1e-8:
+            raise ConservationError(
+                f"Dynamic PNM O2 species conservation violated: j_gdl={j_gdl:.4e}, "
+                f"sum(r_o2)={r_o2_total:.4e}, rel={applied_o2_res:.3e}."
+            )
+        max_o2_flux_res = max(max_o2_flux_res, o2_res, applied_o2_res)
+
+        i_app = r_o2_total * (4.0 * FARADAY) / slab_area_m2
 
         # Periodic effective through-plane O2 diffusivity evaluation (and on snapshot steps)
         need_snap = step in snap_steps
@@ -926,6 +1008,18 @@ def run_dynamic_pnm(
             )
 
         # Check physical termination events
+        if o2_limited and cfg.stop_on_o2_limit:
+            termination = TerminationInfo(
+                status="event:o2_mass_transfer_limit",
+                classification="physical",
+                event_name="o2_mass_transfer_limit",
+                time_s=t_curr,
+                message=(
+                    f"Target current {cfg.target_current_a_per_m2:.1f} A/m^2 exceeded "
+                    f"physical O2 transport limit {i_app:.1f} A/m^2."
+                ),
+            )
+            break
         if perc.active_pt_ratio <= cfg.min_active_pt_ratio:
             termination = TerminationInfo(
                 status="event:pt_deactivation_cutoff",

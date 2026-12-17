@@ -17,10 +17,20 @@ from pemfrost.physics.constants import M_H2, M_H2O, M_N2, M_O2, P_ATM, R_GAS, T_
 # ---------------------------------------------------------------------------
 
 # Reference diffusivities at T_ref = 353.15 K, P_ref = 101325 Pa
-# Source: Jiao & Li (2009) / Huo, Jiao & Park, Applied Energy 233-234 (2019)
+# Source: Jiao & Li, Electrochim. Acta 54 (2009) 6876-6891
 _REF_T_DIFF = 353.15
-_D0_HUO: dict[str, float] = {
+_D0_JIAO: dict[str, float] = {
     "h2": 1.055e-4,
+    "o2": 2.652e-5,
+    "n2": 2.652e-5,
+    "vapor": 2.982e-5,
+}
+
+# Reference diffusivities at T_ref = 333.15 K, P_ref = 101325 Pa
+# Source: Huo, Jiao & Park, Applied Energy 233-234 (2019) 776-788, Table 3
+_REF_T_DIFF_HUO = 333.15
+_D0_HUO_TABLE3: dict[str, float] = {
+    "h2": 1.005e-4,
     "o2": 2.652e-5,
     "n2": 2.652e-5,
     "vapor": 2.982e-5,
@@ -58,7 +68,7 @@ def gas_diffusivity_power_law(
     K. Jiao & X. Li, *Electrochim. Acta* 54 (2009) 6876–6891;
     S. Huo, K. Jiao, J. W. Park, *Applied Energy* 233–234 (2019) 776–788.
     """
-    d0 = _D0_HUO[species] if d0_m2_per_s is None else d0_m2_per_s
+    d0 = _D0_JIAO[species] if d0_m2_per_s is None else d0_m2_per_s
     return d0 * ops.power(temperature_k / t_ref_k, exponent) * (p_ref_pa / pressure_pa)
 
 
@@ -109,6 +119,42 @@ def d_n2_power_law(temperature_k: Any, pressure_pa: Any, params: Any = None) -> 
 @register_correlation("gas.diffusivity.vapor", "power_law")
 def d_vapor_power_law(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
     return gas_diffusivity_power_law("vapor", temperature_k, pressure_pa)
+
+
+@register_correlation("gas.diffusivity.h2", "power_law_huo2019")
+def d_h2_power_law_huo2019(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    """Huo et al. (2019) Table 3 H2 diffusivity with ``T_ref = 333.15 K`` [m^2/s]."""
+    return gas_diffusivity_power_law(
+        "h2", temperature_k, pressure_pa, d0_m2_per_s=_D0_HUO_TABLE3["h2"], t_ref_k=_REF_T_DIFF_HUO
+    )
+
+
+@register_correlation("gas.diffusivity.o2", "power_law_huo2019")
+def d_o2_power_law_huo2019(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    """Huo et al. (2019) Table 3 O2 diffusivity with ``T_ref = 333.15 K`` [m^2/s]."""
+    return gas_diffusivity_power_law(
+        "o2", temperature_k, pressure_pa, d0_m2_per_s=_D0_HUO_TABLE3["o2"], t_ref_k=_REF_T_DIFF_HUO
+    )
+
+
+@register_correlation("gas.diffusivity.n2", "power_law_huo2019")
+def d_n2_power_law_huo2019(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    """Huo et al. (2019) Table 3 N2 diffusivity with ``T_ref = 333.15 K`` [m^2/s]."""
+    return gas_diffusivity_power_law(
+        "n2", temperature_k, pressure_pa, d0_m2_per_s=_D0_HUO_TABLE3["n2"], t_ref_k=_REF_T_DIFF_HUO
+    )
+
+
+@register_correlation("gas.diffusivity.vapor", "power_law_huo2019")
+def d_vapor_power_law_huo2019(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    """Huo et al. (2019) Table 3 cathode water vapor diffusivity with ``T_ref = 333.15 K`` [m^2/s]."""
+    return gas_diffusivity_power_law(
+        "vapor",
+        temperature_k,
+        pressure_pa,
+        d0_m2_per_s=_D0_HUO_TABLE3["vapor"],
+        t_ref_k=_REF_T_DIFF_HUO,
+    )
 
 
 @register_correlation("gas.diffusivity.h2", "fuller")
@@ -404,6 +450,7 @@ def _ionomer_diff_branches(lam: Any, temperature_k: Any) -> tuple[Any, Any]:
     return left, right
 
 
+@register_correlation("ionomer.diffusivity", "motupally_smooth")
 @register_correlation("ionomer.diffusivity", "huo2019_smooth")
 def ionomer_diffusivity_smooth(
     lam: Any,
@@ -412,24 +459,30 @@ def ionomer_diffusivity_smooth(
     *,
     blend_half_width: float = 0.1,
 ) -> Any:
-    """C2-regularized ionomer water diffusivity [m^2/s] (Huo 2019 / Jiao & Li 2009).
+    """C2-regularized 2-branch ionomer water diffusivity [m^2/s] (Motupally 2000 / Jiao & Li 2009).
 
-    Smoothly blends the two Springer/Motupally branches across
+    Smoothly blends the two Motupally/Jiao–Li branches across
     :math:`\\lambda = 2 \\pm 0.1` via :func:`pemfrost.core.ops.smooth_blend`
-    to eliminate the 4x C0 jump at :math:`\\lambda = 2`.
+    to eliminate the C0 jump at :math:`\\lambda = 2`.
+
+    References
+    ----------
+    S. Motupally, A. J. Becker, J. W. Weidner, *J. Electrochem. Soc.* 147 (2000) 3171–3177;
+    K. Jiao & X. Li, *Electrochim. Acta* 54 (2009) 6876–6891.
     """
     lam_pos = ops.smooth_pos(lam, 1e-4)
     left, right = _ionomer_diff_branches(lam_pos, temperature_k)
     return ops.smooth_blend(lam_pos, 2.0, blend_half_width, left, right)
 
 
+@register_correlation("ionomer.diffusivity", "motupally_literal")
 @register_correlation("ionomer.diffusivity", "huo2019_literal")
 def ionomer_diffusivity_literal(
     lam: Any,
     temperature_k: Any,
     params: Any = None,
 ) -> Any:
-    """Literal discontinuous ionomer water diffusivity [m^2/s] (Huo 2019 Eq. 11).
+    """Literal discontinuous 2-branch ionomer water diffusivity [m^2/s] (Motupally 2000 / Jiao & Li 2009).
 
     Retained as a non-default comparison option; flagged by
     :func:`pemfrost.diagnostics.lint_model` for its C0 jump at ``lam = 2``.
@@ -437,6 +490,59 @@ def ionomer_diffusivity_literal(
     lam_pos = ops.maximum(lam, 0.0)
     left, right = _ionomer_diff_branches(lam_pos, temperature_k)
     return ops.where(lam_pos < 2.0, left, right)
+
+
+def _huo2019_eq11_branches(lam: Any, temperature_k: Any) -> tuple[Any, Any, Any, Any]:
+    """Four-branch ionomer diffusivity from Huo, Jiao & Park (2019) Eq. (11) / Ju et al. (2005)."""
+    arrh = 1.0e-10 * ops.exp(2416.0 * (1.0 / 303.0 - 1.0 / temperature_k))
+    b1 = 2.69266e-10 + 0.0 * lam
+    b2 = arrh * (0.87 * (3.0 - lam) + 2.95 * (lam - 2.0))
+    b3 = arrh * (2.9514 * (4.0 - lam) + 1.642454 * (lam - 3.0))
+    poly4 = 2.563 + lam * (-0.33 + lam * (0.0264 - 0.000671 * lam))
+    b4 = arrh * ops.smooth_pos(poly4, 1e-3)
+    return b1, b2, b3, b4
+
+
+@register_correlation("ionomer.diffusivity", "huo2019_eq11_smooth")
+def ionomer_diffusivity_huo2019_eq11_smooth(
+    lam: Any,
+    temperature_k: Any,
+    params: Any = None,
+    *,
+    blend_half_width: float = 0.1,
+) -> Any:
+    """C2-regularized 4-branch ionomer water diffusivity [m^2/s] (Huo, Jiao & Park 2019 Eq. 11).
+
+    References
+    ----------
+    S. Huo, K. Jiao, J. W. Park, *Applied Energy* 233–234 (2019) 776–788, Eq. (11);
+    H. Ju, C.-Y. Wang, S. Cleghorn, U. Beuscher, *J. Electrochem. Soc.* 152 (2005) A1645–A1653.
+    """
+    lam_pos = ops.smooth_pos(lam, 1e-4)
+    b1, b2, b3, b4 = _huo2019_eq11_branches(lam_pos, temperature_k)
+    m12 = ops.smooth_blend(lam_pos, 2.0, blend_half_width, b1, b2)
+    m123 = ops.smooth_blend(lam_pos, 3.0, blend_half_width, m12, b3)
+    return ops.smooth_blend(lam_pos, 4.0, blend_half_width, m123, b4)
+
+
+@register_correlation("ionomer.diffusivity", "huo2019_eq11_literal")
+def ionomer_diffusivity_huo2019_eq11_literal(
+    lam: Any,
+    temperature_k: Any,
+    params: Any = None,
+) -> Any:
+    """Literal discontinuous 4-branch ionomer water diffusivity [m^2/s] (Huo, Jiao & Park 2019 Eq. 11).
+
+    Retained as a non-default comparison option; flagged by
+    :func:`pemfrost.diagnostics.lint_model` for its C0 jump at ``lam = 2``.
+    """
+    lam_pos = ops.maximum(lam, 0.0)
+    b1, b2, b3, b4 = _huo2019_eq11_branches(lam_pos, temperature_k)
+    return ops.where(
+        lam_pos <= 2.0,
+        b1,
+        ops.where(lam_pos <= 3.0, b2, ops.where(lam_pos <= 4.0, b3, b4)),
+    )
 
 
 @register_correlation("ionomer.lambda_eq", "springer")

@@ -264,7 +264,7 @@ def test_power_law_tpb_exponent_and_areal_loading_comparison() -> None:
             dt_s=0.5,
             temperature_k=258.15,
             lambda_init=5.5,
-            orr_rate_const_m_per_s=1.8e-4,
+            orr_rate_const_m_per_s=4.0e-6,
             tpb_model="areal_loading",
         ),
     )
@@ -275,7 +275,7 @@ def test_power_law_tpb_exponent_and_areal_loading_comparison() -> None:
             dt_s=0.5,
             temperature_k=258.15,
             lambda_init=5.5,
-            orr_rate_const_m_per_s=1.8e-4,
+            orr_rate_const_m_per_s=4.0e-6,
             tpb_model="volume_saturation",
             tpb_beta_ice=1.5,
             compute_d_eff_every=1,

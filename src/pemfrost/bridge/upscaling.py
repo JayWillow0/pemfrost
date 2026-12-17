@@ -23,7 +23,10 @@ from pemfrost.core import ops
 from pemfrost.core.exceptions import ParameterError
 from pemfrost.core.parameters import ParameterSet
 from pemfrost.core.tabulated import Tabulated1D
-from pemfrost.micro.capillary import run_invasion_percolation
+from pemfrost.micro.capillary import (
+    compute_liquid_relative_permeability,
+    run_invasion_percolation,
+)
 from pemfrost.micro.dynamic import DynamicPNMResult
 from pemfrost.micro.homogenizer import ModeASweepResult, run_mode_a_sweep
 from pemfrost.micro.network import PorousNetwork
@@ -32,6 +35,7 @@ from pemfrost.physics.transport import water_surface_tension_huo
 
 DiffusivityBridgeMode = Literal["relative_to_dry", "absolute"]
 SaturationBasis = Literal["cl", "global"]
+LiquidRelPermMethod = Literal["pnm_poiseuille", "corey_analytic"]
 
 
 def _resample_1d(x_src: np.ndarray, y_src: np.ndarray, x_dst: np.ndarray) -> np.ndarray:
@@ -60,23 +64,36 @@ def _resample_1d(x_src: np.ndarray, y_src: np.ndarray, x_dst: np.ndarray) -> np.
     return np.asarray(np.interp(x_dst, np.asarray(ux), np.asarray(uy)), dtype=float)
 
 
-def _extract_pc_curve(
+def _extract_pc_and_krl(
     network: PorousNetwork,
     pc_sat_grid: np.ndarray,
     *,
     temperature_k: float,
+    k_rl_method: LiquidRelPermMethod,
+    k_rl_exponent: float,
     inv_result: Any | None = None,
-) -> tuple[np.ndarray, float | None]:
-    """Extract a monotone capillary drainage pressure curve ``p_c(s)`` [Pa] on ``pc_sat_grid``."""
+) -> tuple[np.ndarray, np.ndarray, float | None]:
+    """Extract monotone capillary drainage ``p_c(s)`` [Pa] and liquid relative permeability ``k_rl(s)``."""
     inv = (
         inv_result
         if inv_result is not None
         else run_invasion_percolation(network, temperature_k=temperature_k)
     )
     pc_vals = _resample_1d(inv.saturation_curve, inv.pc_curve_pa, pc_sat_grid)
-    # Enforce non-decreasing drainage pressure envelope
     pc_mono = pava_isotonic(pc_vals, increasing=True)
-    return pc_mono, inv.mpl_breakthrough_pc_pa
+    if k_rl_method == "pnm_poiseuille":
+        krl_raw = compute_liquid_relative_permeability(
+            network,
+            inv,
+            pc_sat_grid,
+            temperature_k=temperature_k,
+        )
+        krl_mono = np.clip(pava_isotonic(krl_raw, increasing=True), 0.0, 1.0)
+    elif k_rl_method == "corey_analytic":
+        krl_mono = np.power(np.clip(pc_sat_grid, 0.0, 1.0), k_rl_exponent)
+    else:
+        raise ParameterError(f"Unsupported k_rl_method '{k_rl_method}'.")
+    return pc_mono, krl_mono, inv.mpl_breakthrough_pc_pa
 
 
 def homogenize_effective_properties(
@@ -97,6 +114,7 @@ def homogenize_effective_properties(
     pressure_pa: float = 1.5 * P_ATM,
     tpb_model: str = "volume_saturation",
     tpb_kwargs: Mapping[str, Any] | None = None,
+    k_rl_method: LiquidRelPermMethod = "pnm_poiseuille",
     k_rl_exponent: float = 3.0,
     enforce_monotonicity: bool = True,
 ) -> EffectivePropertyTable:
@@ -106,6 +124,15 @@ def homogenize_effective_properties(
     - a single :class:`~pemfrost.micro.homogenizer.ModeASweepResult` or sequence of realizations;
     - a single :class:`~pemfrost.micro.dynamic.DynamicPNMResult` or sequence of realizations;
     - a network factory ``network_factory(seed: int) -> PorousNetwork`` evaluated across ``seeds``.
+
+    Note on REV homogenization scope
+    --------------------------------
+    Quasi-static Mode A sweeps on statistically homogeneous single-layer CL
+    networks represent local constitutive laws suitable for per-cell macroscale
+    evaluation. Full-thickness composite (CL+MPL) or transient Mode B
+    trajectories reflect slab-integrated effective responses under spatially
+    non-uniform ice profiles and are tagged ``rev_scope='full_slab_effective'``
+    in ``table.metadata``.
 
     Parameters
     ----------
@@ -122,8 +149,13 @@ def homogenize_effective_properties(
     saturation_basis : {'cl', 'global'}
         Whether to index curves by catalyst-layer ice saturation (default ``'cl'``) or
         global network ice saturation.
+    k_rl_method : {'pnm_poiseuille', 'corey_analytic'}
+        Method for computing ``k_rl(s_l)``:
+        - ``'pnm_poiseuille'`` (default): solved directly from Hagen–Poiseuille
+          liquid-cluster percolation across the pore network;
+        - ``'corey_analytic'``: analytic Corey power-law ``s^k_rl_exponent``.
     k_rl_exponent : float
-        Corey/power-law liquid relative permeability exponent ``k_rl(s) = s^n`` (default 3.0).
+        Corey power-law exponent used only when ``k_rl_method='corey_analytic'`` (default 3.0).
     enforce_monotonicity : bool
         If ``True`` (default), applies exact L2 isotonic projection (PAVA) so
         diffusivity/ECSA are non-increasing and ``p_c``/``k_rl`` are non-decreasing.
@@ -135,6 +167,8 @@ def homogenize_effective_properties(
     """
     if n_grid < 2 or n_pc_grid < 2:
         raise ParameterError("n_grid and n_pc_grid must be >= 2.")
+    if k_rl_method not in ("pnm_poiseuille", "corey_analytic"):
+        raise ParameterError(f"Unsupported k_rl_method '{k_rl_method}'.")
     if k_rl_exponent <= 0.0:
         raise ParameterError(f"k_rl_exponent must be positive, got {k_rl_exponent}.")
 
@@ -184,10 +218,12 @@ def homogenize_effective_properties(
     ecsa_samples: list[np.ndarray] = []
     perc_samples: list[np.ndarray] = []
     pc_samples: list[np.ndarray] = []
+    krl_samples: list[np.ndarray] = []
     bt_values: list[float] = []
     porosities: list[float] = []
     used_seeds: list[int] = []
     geom_hashes: list[str] = []
+    n_regions_set: set[int] = set()
 
     if mode_a_runs:
         source_mode: Literal["mode_a", "mode_b"] = "mode_a"
@@ -216,10 +252,17 @@ def homogenize_effective_properties(
             ecsa_samples.append(_resample_1d(s_raw, ecsa, s_grid))
             perc_samples.append(_resample_1d(s_raw, perc, s_grid))
 
-            pc_c, bt = _extract_pc_curve(
-                r.network, pc_sat_grid, temperature_k=ref_t, inv_result=r.invasion
+            pc_c, krl_c, bt = _extract_pc_and_krl(
+                r.network,
+                pc_sat_grid,
+                temperature_k=ref_t,
+                k_rl_method=k_rl_method,
+                k_rl_exponent=k_rl_exponent,
+                inv_result=r.invasion,
             )
             pc_samples.append(pc_c)
+            krl_samples.append(krl_c)
+            n_regions_set.add(len(r.network.region_names))
             if bt is not None:
                 bt_values.append(float(bt))
             porosities.append(r.network.porosity)
@@ -251,8 +294,16 @@ def homogenize_effective_properties(
             ecsa_samples.append(_resample_1d(s_raw, ecsa, s_grid))
             perc_samples.append(_resample_1d(s_raw, perc, s_grid))
 
-            pc_c, bt = _extract_pc_curve(r.network, pc_sat_grid, temperature_k=ref_t)
+            pc_c, krl_c, bt = _extract_pc_and_krl(
+                r.network,
+                pc_sat_grid,
+                temperature_k=ref_t,
+                k_rl_method=k_rl_method,
+                k_rl_exponent=k_rl_exponent,
+            )
             pc_samples.append(pc_c)
+            krl_samples.append(krl_c)
+            n_regions_set.add(len(r.network.region_names))
             if bt is not None:
                 bt_values.append(float(bt))
             porosities.append(r.network.porosity)
@@ -264,6 +315,7 @@ def homogenize_effective_properties(
     ecsa_mat = np.vstack(ecsa_samples)
     perc_mat = np.vstack(perc_samples)
     pc_mat = np.vstack(pc_samples)
+    krl_mat = np.vstack(krl_samples)
 
     d_abs_mean = np.mean(d_abs_mat, axis=0)
     d_abs_std = np.std(d_abs_mat, axis=0, ddof=1) if d_abs_mat.shape[0] > 1 else np.zeros(n_grid)
@@ -273,6 +325,7 @@ def homogenize_effective_properties(
     perc_mean = np.mean(perc_mat, axis=0)
     pc_mean = np.mean(pc_mat, axis=0)
     pc_std = np.std(pc_mat, axis=0, ddof=1) if pc_mat.shape[0] > 1 else np.zeros(n_pc_grid)
+    k_rl_mean = np.mean(krl_mat, axis=0)
 
     max_monotone_adj = 0.0
     if enforce_monotonicity:
@@ -281,23 +334,28 @@ def homogenize_effective_properties(
         ecsa_proj = np.clip(pava_isotonic(ecsa_mean, increasing=False), 0.0, 1.0)
         perc_proj = np.clip(pava_isotonic(perc_mean, increasing=False), 0.0, 1.0)
         pc_proj = pava_isotonic(pc_mean, increasing=True)
+        k_rl_proj = np.clip(pava_isotonic(k_rl_mean, increasing=True), 0.0, 1.0)
 
         max_monotone_adj = max(
             float(np.max(np.abs(d_rel_proj - d_rel_mean))),
             float(np.max(np.abs(ecsa_proj - ecsa_mean))),
         )
-        d_abs_mean, d_rel_mean, ecsa_mean, perc_mean, pc_mean = (
+        d_abs_mean, d_rel_mean, ecsa_mean, perc_mean, pc_mean, k_rl_mean = (
             d_abs_proj,
             d_rel_proj,
             ecsa_proj,
             perc_proj,
             pc_proj,
+            k_rl_proj,
         )
 
-    # Smooth monotone liquid relative permeability curve on pc_sat_grid
-    k_rl_mean = np.power(np.clip(pc_sat_grid, 0.0, 1.0), k_rl_exponent)
     sigma_ref = float(water_surface_tension_huo(ref_t))
     bt_mean = float(np.mean(bt_values)) if bt_values else None
+    rev_scope = (
+        "homogeneous_single_layer"
+        if (source_mode == "mode_a" and n_regions_set == {1})
+        else "full_slab_effective"
+    )
 
     return EffectivePropertyTable(
         s_grid=s_grid,
@@ -323,7 +381,9 @@ def homogenize_effective_properties(
         closures=closures,
         metadata={
             "saturation_basis": saturation_basis,
-            "k_rl_exponent": k_rl_exponent,
+            "k_rl_method": k_rl_method,
+            "k_rl_exponent": k_rl_exponent if k_rl_method == "corey_analytic" else None,
+            "rev_scope": rev_scope,
             "enforce_monotonicity": enforce_monotonicity,
             "max_monotone_adjustment": max_monotone_adj,
         },

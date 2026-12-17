@@ -65,21 +65,21 @@ def run_macro_ablation_suite(
     }
     cases: list[tuple[str, str, str, dict[str, Any]]] = [
         (
-            "0_baseline_huo2019",
-            "Huo (2019) direct-prediction baseline (isobaric Fick)",
-            "huo2019",
+            "0_baseline_standard",
+            "Standard direct-prediction baseline (isobaric Fick)",
+            "standard",
             {},
         ),
         (
             "a_darcy_pressure",
             "+ Darcy gas total-pressure venting",
-            "huo2019",
+            "standard",
             {"macro.gas_transport": "darcy_pressure"},
         ),
         (
             "b_robin_vapor_bc",
             "+ Robin mass-transfer vapor boundary (h_m = 0.02 m/s)",
-            "huo2019",
+            "standard",
             {
                 "macro.bc.anode.vapor": "robin_mass_transfer",
                 "macro.bc.cathode.vapor": "robin_mass_transfer",
@@ -88,13 +88,13 @@ def run_macro_ablation_suite(
         (
             "c_ecsa_percolation",
             "+ Decoupled ECSA log-Hermite percolation cutoff (s_i_crit = 0.85)",
-            "huo2019",
+            "standard",
             {"electrochem.ecsa_availability": "percolation_cutoff"},
         ),
         (
             "d_dual_psat_supercooled",
             "+ Murphy-Koop dual p_sat(l/i) & supercooling trigger (5 K)",
-            "huo2019",
+            "standard",
             {
                 "thermo.p_sat_liquid": "murphy_koop_liquid",
                 "thermo.p_sat_ice": "murphy_koop_ice",
@@ -104,7 +104,7 @@ def run_macro_ablation_suite(
         (
             "e_low_t_orr_contact",
             "+ Low-T ORR Tafel multiplier (1.25) & contact resistance (1.5e-5 Ohm*m^2)",
-            "huo2019",
+            "standard",
             {
                 "electrochem.cathode.tafel_multiplier": 1.25,
                 "electrochem.contact_resistance": 1.5e-5,

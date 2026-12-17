@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import heapq
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.sparse import coo_matrix, diags
+from scipy.sparse.csgraph import connected_components
+from scipy.sparse.linalg import splu
 
 from pemfrost.core.exceptions import ParameterError
 from pemfrost.core.registry import get_correlation, register_correlation
 from pemfrost.micro.network import PorousNetwork
-from pemfrost.physics.transport import water_surface_tension_huo
+from pemfrost.physics.transport import water_surface_tension_huo, water_viscosity_vft
 
 CapillaryEntryCallable = Callable[[PorousNetwork, float], np.ndarray]
 
@@ -287,3 +291,144 @@ def run_invasion_percolation(
         gdl_breakthrough_pc_pa=gdl_bt_pc,
         seed_mask=seed_mask,
     )
+
+
+def _solve_hydraulic_spanning_flow(
+    network: PorousNetwork,
+    g_hyd: np.ndarray,
+    active_pores: np.ndarray,
+    inlet_label: str,
+    outlet_label: str,
+) -> float:
+    """Solve unit-pressure-drop steady Hagen–Poiseuille flow across spanning active pores [m^3/(Pa*s)]."""
+    n_p = network.n_pores
+    p0 = network.throat_conns[:, 0]
+    p1 = network.throat_conns[:, 1]
+    t_open = (g_hyd > 0.0) & active_pores[p0] & active_pores[p1]
+    if not np.any(t_open):
+        return 0.0
+
+    op0 = p0[t_open]
+    op1 = p1[t_open]
+    rows = np.concatenate([op0, op1])
+    cols = np.concatenate([op1, op0])
+    adj = coo_matrix((np.ones(rows.size, dtype=np.int8), (rows, cols)), shape=(n_p, n_p)).tocsr()
+    _, labels = connected_components(adj, directed=False, return_labels=True)
+
+    inlet_mask = np.asarray(network.boundary_labels[inlet_label], dtype=bool) & active_pores
+    outlet_mask = np.asarray(network.boundary_labels[outlet_label], dtype=bool) & active_pores
+    if not (np.any(inlet_mask) and np.any(outlet_mask)):
+        return 0.0
+
+    in_comps = set(np.unique(labels[inlet_mask]).tolist())
+    out_comps = set(np.unique(labels[outlet_mask]).tolist())
+    span_comps = in_comps & out_comps
+    if not span_comps:
+        return 0.0
+
+    span_mask = active_pores & np.isin(labels, list(span_comps))
+    in_p = span_mask & inlet_mask
+    out_p = span_mask & outlet_mask & (~in_p)
+    int_p = span_mask & (~in_p) & (~out_p)
+
+    t_act = t_open & span_mask[p0] & span_mask[p1]
+    ap0 = p0[t_act]
+    ap1 = p1[t_act]
+    ag = g_hyd[t_act]
+
+    direct_io = (in_p[ap0] & out_p[ap1]) | (in_p[ap1] & out_p[ap0])
+    q_direct = float(np.sum(ag[direct_io]))
+
+    int_idx = np.flatnonzero(int_p)
+    n_int = int(int_idx.size)
+    if n_int == 0:
+        return q_direct
+
+    g2i = np.full(n_p, -1, dtype=np.int64)
+    g2i[int_idx] = np.arange(n_int, dtype=np.int64)
+    i0 = g2i[ap0]
+    i1 = g2i[ap1]
+    m0 = i0 >= 0
+    m1 = i1 >= 0
+
+    diag = np.zeros(n_int, dtype=float)
+    rhs_in = np.zeros(n_int, dtype=float)
+    rhs_out = np.zeros(n_int, dtype=float)
+    np.add.at(diag, i0[m0], ag[m0])
+    np.add.at(diag, i1[m1], ag[m1])
+
+    both_int = m0 & m1
+    r_mat = np.concatenate([i0[both_int], i1[both_int], np.arange(n_int, dtype=np.int64)])
+    c_mat = np.concatenate([i1[both_int], i0[both_int], np.arange(n_int, dtype=np.int64)])
+    v_mat = np.concatenate([-ag[both_int], -ag[both_int], diag])
+    mat = coo_matrix((v_mat, (r_mat, c_mat)), shape=(n_int, n_int)).tocsc()
+
+    m0_in = m0 & in_p[ap1]
+    m1_in = m1 & in_p[ap0]
+    np.add.at(rhs_in, i0[m0_in], ag[m0_in])
+    np.add.at(rhs_in, i1[m1_in], ag[m1_in])
+
+    m0_out = m0 & out_p[ap1]
+    m1_out = m1 & out_p[ap0]
+    np.add.at(rhs_out, i0[m0_out], ag[m0_out])
+    np.add.at(rhs_out, i1[m1_out], ag[m1_out])
+
+    inv_sqrt_d = 1.0 / np.sqrt(diag)
+    scale_op = diags(inv_sqrt_d, format="csc")
+    lu = splu((scale_op @ mat @ scale_op).tocsc())
+    p_int = inv_sqrt_d * lu.solve(inv_sqrt_d * rhs_in)
+    u_int = inv_sqrt_d * lu.solve(inv_sqrt_d * rhs_out)
+
+    q_in = float(np.dot(rhs_in, u_int)) + q_direct
+    q_out = float(np.dot(rhs_out, p_int)) + q_direct
+    return max(0.0, 0.5 * (q_in + q_out))
+
+
+def compute_liquid_relative_permeability(
+    network: PorousNetwork,
+    invasion: InvasionPercolationResult,
+    sat_grid: np.ndarray,
+    *,
+    inlet_label: str = "membrane",
+    outlet_label: str = "gdl",
+    temperature_k: float = 263.15,
+) -> np.ndarray:
+    """Compute PNM Hagen–Poiseuille liquid relative permeability ``k_rl(s_l)`` along invasion sequence.
+
+    At each saturation knot ``s`` in ``sat_grid``, evaluates the steady-state
+    liquid flow across the spanning cluster of liquid-invaded pores using
+    cylindrical Poiseuille throat conductances
+    :math:`g_{l,t} = \\frac{\\pi r_t^4}{8\\mu_l(T) L_t}` and normalizes by the
+    fully liquid-saturated single-phase flow :math:`Q_{\\text{sat}}`.
+    """
+    s_arr = np.asarray(sat_grid, dtype=float)
+    mu_l = float(water_viscosity_vft(temperature_k))
+    area_mult = network.throat_props.get("area_multiplier")
+    scale = np.ones(network.n_throats, dtype=float) if area_mult is None else area_mult
+    g_sat = scale * math.pi * (network.throat_radius**4) / (8.0 * mu_l * network.throat_length)
+
+    all_open = np.ones(network.n_pores, dtype=bool)
+    q_sat = _solve_hydraulic_spanning_flow(network, g_sat, all_open, inlet_label, outlet_label)
+    if q_sat <= 1e-30:
+        return np.zeros_like(s_arr, dtype=float)
+
+    p0 = network.throat_conns[:, 0]
+    p1 = network.throat_conns[:, 1]
+    k_rl = np.zeros_like(s_arr, dtype=float)
+    for idx, s_val in enumerate(s_arr):
+        s_clamped = float(np.clip(s_val, 0.0, 1.0))
+        if s_clamped <= 1e-12:
+            k_rl[idx] = 0.0
+        elif s_clamped >= 1.0 - 1e-9:
+            k_rl[idx] = 1.0
+        else:
+            s_l_pore = invasion.saturation_field_at(s_clamped)
+            liq_mask = s_l_pore > 1e-6
+            # Active liquid throat conductance weighted by minimum endpoint fill
+            s_throat = np.minimum(s_l_pore[p0], s_l_pore[p1])
+            g_curr = np.where(liq_mask[p0] & liq_mask[p1], g_sat * s_throat, 0.0)
+            q_curr = _solve_hydraulic_spanning_flow(
+                network, g_curr, liq_mask, inlet_label, outlet_label
+            )
+            k_rl[idx] = float(np.clip(q_curr / q_sat, 0.0, 1.0))
+    return k_rl

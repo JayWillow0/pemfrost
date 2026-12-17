@@ -250,6 +250,23 @@ def ecsa_availability_power_law(
     return f_i * f_l
 
 
+@register_correlation("electrochem.ecsa_availability", "combined_saturation")
+def ecsa_availability_combined_saturation(
+    s_i: Any,
+    s_l: Any = 0.0,
+    params: Any = None,
+    *,
+    beta: float = 1.0,
+    eps_reg: float = 1e-6,
+) -> Any:
+    """Combined liquid-and-ice active-site blockage :math:`(1 - s_l - s_i)^\\beta`.
+
+    Matches Huo, Jiao & Park (*Applied Energy* 233–234, 2019, Eq. 6) when
+    ``beta = 1.0`` and Zang, Hao & Zhu (*Energy* 271, 2023, Eq. 4).
+    """
+    return ops.power(ops.smooth_pos(1.0 - s_l - s_i, eps_reg), beta)
+
+
 @register_correlation("electrochem.ecsa_availability", "percolation_cutoff")
 def ecsa_availability_percolation_cutoff(
     s_i: Any,

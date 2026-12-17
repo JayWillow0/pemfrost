@@ -189,7 +189,7 @@ class LayerStack:
         n_mem: int = 3,
         cl_grading_ratio: float = 1.0,
     ) -> LayerStack:
-        """Build the standard 11-layer Huo (2019) / Jiao & Li (2009) PEMFC MEA stack.
+        """Build the standard 11-layer Jiao & Li (2009)-lineage PEMFC MEA stack.
 
         Layers (anode -> cathode):
         ``a_ep | a_bp | a_gdl | a_mpl | a_cl | mem | c_cl | c_mpl | c_gdl | c_bp | c_ep``.
@@ -320,6 +320,183 @@ class LayerStack:
                     contact_angle_deg=110.0,
                     sigma_s=300.0,
                     k_dry=1.5,
+                    rho_cp_dry=5.68e5,
+                    r_pore_m=5.0e-6,
+                ),
+                LayerSpec(
+                    name="c_bp",
+                    kind="BP",
+                    side="cathode",
+                    thickness_m=1.0e-3,
+                    n_cells=n_bp,
+                    sigma_s=20000.0,
+                    k_dry=20.0,
+                    rho_cp_dry=1.58e6,
+                ),
+                LayerSpec(
+                    name="c_ep",
+                    kind="EP",
+                    side="cathode",
+                    thickness_m=1.0e-3,
+                    n_cells=n_ep,
+                    sigma_s=20000.0,
+                    k_dry=20.0,
+                    rho_cp_dry=1.58e6,
+                ),
+            ]
+        )
+
+    @classmethod
+    def huo2019_mea(
+        cls,
+        *,
+        n_ep: int = 1,
+        n_bp: int = 1,
+        n_gdl: int = 2,
+        n_mpl: int = 2,
+        n_cl: int = 3,
+        n_mem: int = 3,
+        cl_grading_ratio: float = 1.0,
+    ) -> LayerStack:
+        """Build the strict Huo, Jiao & Park (2019) Table 1 & Table 5 11-layer MEA stack.
+
+        Parameters follow Huo, Jiao & Park (*Applied Energy* 233–234, 2019, 776–788):
+        - Thicknesses (Table 1): BP 2000 um (split 1000+1000 um), GDL 270 um,
+          MPL 30 um, CL 10 um, membrane 30 um.
+        - Ionomer volume fraction in CL (Table 1): ``omega_ion = 0.40``.
+        - Porosities (Table 1): GDL 0.60, MPL 0.40, CL 0.30.
+        - Contact angles (Table 1): GDL 120 deg, MPL 150 deg, CL 100 deg.
+        - Intrinsic permeabilities (Table 1): GDL 6.2e-12, MPL 6.2e-12, CL 6.2e-13 m^2.
+        - Electrical conductivities (Table 1): BP 20000, GDL/MPL/CL 300 S/m.
+        - Intrinsic thermal conductivities (Table 5): MEM 0.95, CL/MPL/GDL 1.0, BP 20.0 W/(m*K).
+        - Characteristic CL pore radius: 12 nm (24 nm mean diameter, Zang et al. 2023 citing Huo 2019).
+        """
+        cl_a_grade: GradingMode = "to_right" if cl_grading_ratio > 1.0 else "uniform"
+        cl_c_grade: GradingMode = "to_left" if cl_grading_ratio > 1.0 else "uniform"
+        mpl_c_grade: GradingMode = "to_left" if cl_grading_ratio > 1.0 else "uniform"
+        return cls(
+            [
+                LayerSpec(
+                    name="a_ep",
+                    kind="EP",
+                    side="anode",
+                    thickness_m=1.0e-3,
+                    n_cells=n_ep,
+                    sigma_s=20000.0,
+                    k_dry=20.0,
+                    rho_cp_dry=1.58e6,
+                ),
+                LayerSpec(
+                    name="a_bp",
+                    kind="BP",
+                    side="anode",
+                    thickness_m=1.0e-3,
+                    n_cells=n_bp,
+                    sigma_s=20000.0,
+                    k_dry=20.0,
+                    rho_cp_dry=1.58e6,
+                ),
+                LayerSpec(
+                    name="a_gdl",
+                    kind="GDL",
+                    side="anode",
+                    thickness_m=2.7e-4,
+                    n_cells=n_gdl,
+                    porosity=0.60,
+                    permeability_m2=6.2e-12,
+                    contact_angle_deg=120.0,
+                    sigma_s=300.0,
+                    k_dry=1.0,
+                    rho_cp_dry=5.68e5,
+                    r_pore_m=5.0e-6,
+                ),
+                LayerSpec(
+                    name="a_mpl",
+                    kind="MPL",
+                    side="anode",
+                    thickness_m=3.0e-5,
+                    n_cells=n_mpl,
+                    porosity=0.40,
+                    permeability_m2=6.2e-12,
+                    contact_angle_deg=150.0,
+                    sigma_s=300.0,
+                    k_dry=1.0,
+                    rho_cp_dry=2.0e6,
+                    r_pore_m=1.5e-7,
+                ),
+                LayerSpec(
+                    name="a_cl",
+                    kind="CL",
+                    side="anode",
+                    thickness_m=1.0e-5,
+                    n_cells=n_cl,
+                    grading=cl_a_grade,
+                    grading_ratio=cl_grading_ratio,
+                    porosity=0.30,
+                    omega_ion=0.40,
+                    permeability_m2=6.2e-13,
+                    contact_angle_deg=100.0,
+                    sigma_s=300.0,
+                    k_dry=1.0,
+                    rho_cp_dry=3.30e6,
+                    r_pore_m=1.2e-8,
+                ),
+                LayerSpec(
+                    name="mem",
+                    kind="MEM",
+                    side="mem",
+                    thickness_m=3.0e-5,
+                    n_cells=n_mem,
+                    porosity=0.0,
+                    omega_ion=1.0,
+                    sigma_s=0.0,
+                    k_dry=0.95,
+                    rho_cp_dry=1.65e6,
+                ),
+                LayerSpec(
+                    name="c_cl",
+                    kind="CL",
+                    side="cathode",
+                    thickness_m=1.0e-5,
+                    n_cells=n_cl,
+                    grading=cl_c_grade,
+                    grading_ratio=cl_grading_ratio,
+                    porosity=0.30,
+                    omega_ion=0.40,
+                    permeability_m2=6.2e-13,
+                    contact_angle_deg=100.0,
+                    sigma_s=300.0,
+                    k_dry=1.0,
+                    rho_cp_dry=3.30e6,
+                    r_pore_m=1.2e-8,
+                ),
+                LayerSpec(
+                    name="c_mpl",
+                    kind="MPL",
+                    side="cathode",
+                    thickness_m=3.0e-5,
+                    n_cells=n_mpl,
+                    grading=mpl_c_grade,
+                    grading_ratio=cl_grading_ratio,
+                    porosity=0.40,
+                    permeability_m2=6.2e-12,
+                    contact_angle_deg=150.0,
+                    sigma_s=300.0,
+                    k_dry=1.0,
+                    rho_cp_dry=2.0e6,
+                    r_pore_m=1.5e-7,
+                ),
+                LayerSpec(
+                    name="c_gdl",
+                    kind="GDL",
+                    side="cathode",
+                    thickness_m=2.7e-4,
+                    n_cells=n_gdl,
+                    porosity=0.60,
+                    permeability_m2=6.2e-12,
+                    contact_angle_deg=120.0,
+                    sigma_s=300.0,
+                    k_dry=1.0,
                     rho_cp_dry=5.68e5,
                     r_pore_m=5.0e-6,
                 ),

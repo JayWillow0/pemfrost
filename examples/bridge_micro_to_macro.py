@@ -67,7 +67,7 @@ def main() -> None:
     reloaded = EffectivePropertyTable.load(out_path)
     bundle = to_macro_closures(reloaded, diffusivity_mode="relative_to_dry")
 
-    base_preset = load_preset("huo2019")
+    base_preset = load_preset("standard")
     bridged_params = bundle.apply_to(base_preset.params)
 
     report = lint_model(bridged_params)
@@ -81,14 +81,14 @@ def main() -> None:
 
     print("3. Running baseline vs micro-bridged 1D MEA cold-start DAE (-10 degC, 1000 A/m^2)...")
     res_base = solve_macro(
-        "huo2019",
+        "standard",
         t_end_s=25.0,
         overrides={"macro.lambda_init": 6.5},
         protocol=protocol,
         solver_options=opts,
     )
     res_bridge = solve_macro(
-        "huo2019",
+        "standard",
         t_end_s=25.0,
         overrides={"macro.lambda_init": 6.5, **bundle.closures},
         protocol=protocol,
@@ -101,8 +101,8 @@ def main() -> None:
     )
 
     for label, res in (
-        ("Baseline (huo2019)", res_base),
-        ("Micro-bridged     ", res_bridge),
+        ("Baseline (standard)", res_base),
+        ("Micro-bridged      ", res_bridge),
     ):
         bud = res.budget
         v_end = float(res.scalars["voltage_v"][-1])

@@ -228,3 +228,153 @@ def test_power_law_tpb_negative_and_zero_exponents() -> None:
         + res_zero.scalars["pt_loss_inaccessible"]
     )
     np.testing.assert_allclose(total, 1.0, atol=1e-12)
+
+
+def test_galvanostatic_impossible_current_conserves_o2_and_triggers_physical_limit() -> None:
+    """Galvanostatic root-find never rescales r_o2 beyond diffusive supply and enforces exact O2 conservation."""
+    net = build_cl_mpl_composite(n_pores_cl=180, n_pores_mpl=240, seed=51)
+
+    # Trigger case: physically impossible current (2e5 A/m^2) exceeds GDL+MPL O2 mass-transfer limit
+    res_lim = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=5.0,
+            dt_s=0.5,
+            temperature_k=263.15,
+            reaction_mode="galvanostatic",
+            target_current_a_per_m2=2.0e5,
+            stop_on_o2_limit=True,
+        ),
+    )
+    assert res_lim.termination.status == "event:o2_mass_transfer_limit"
+    assert res_lim.termination.classification == "physical"
+    assert res_lim.budget.max_o2_flux_rel_residual < 1e-10
+    assert res_lim.budget.water_rel_residual < 1e-12
+    assert float(np.max(res_lim.scalars["apparent_current_a_per_m2"])) < 2.0e5
+
+    # Non-trigger case: achievable 800 A/m^2 tracks target precisely with exact O2 conservation
+    res_ok = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=2.0,
+            dt_s=0.5,
+            temperature_k=263.15,
+            reaction_mode="galvanostatic",
+            target_current_a_per_m2=800.0,
+        ),
+    )
+    assert res_ok.termination.status == "completed"
+    assert res_ok.budget.max_o2_flux_rel_residual < 1e-10
+    assert res_ok.budget.water_rel_residual < 1e-12
+    np.testing.assert_allclose(res_ok.scalars["apparent_current_a_per_m2"], 800.0, rtol=1e-5)
+
+    # Bypass 1: stop_on_o2_limit=False caps at true supply ceiling without breaking O2 balance
+    res_cont = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=2.0,
+            dt_s=0.5,
+            temperature_k=263.15,
+            reaction_mode="galvanostatic",
+            target_current_a_per_m2=2.0e5,
+            min_active_pt_ratio=-1.0,
+            stop_on_o2_limit=False,
+        ),
+    )
+    assert res_cont.termination.status == "completed"
+    assert res_cont.budget.max_o2_flux_rel_residual < 1e-10
+    assert res_cont.budget.water_rel_residual < 1e-12
+    assert np.all(res_cont.scalars["apparent_current_a_per_m2"] < 2.0e5)
+
+    # Bypass 2: zero-Pt network in galvanostatic mode triggers physical limit cleanly (zero NaN)
+    props = {k: v.copy() for k, v in net.pore_props.items()}
+    props["pt_area_m2"] = np.zeros(net.n_pores, dtype=float)
+    zero_net = PorousNetwork(
+        pore_coords=net.pore_coords,
+        pore_radius=net.pore_radius,
+        pore_volume=net.pore_volume,
+        throat_conns=net.throat_conns,
+        throat_radius=net.throat_radius,
+        throat_length=net.throat_length,
+        region_id=net.region_id,
+        region_names=net.region_names,
+        boundary_labels=net.boundary_labels,
+        domain_size_m=net.domain_size_m,
+        pore_props=props,
+        throat_props=net.throat_props,
+        seed=net.seed,
+        metadata=net.metadata,
+    )
+    res_zero = run_dynamic_pnm(
+        zero_net,
+        DynamicPNMConfig(
+            t_end_s=2.0,
+            dt_s=0.5,
+            temperature_k=263.15,
+            reaction_mode="galvanostatic",
+            target_current_a_per_m2=500.0,
+            min_active_pt_ratio=-1.0,
+            stop_on_o2_limit=True,
+        ),
+    )
+    assert res_zero.termination.status == "event:o2_mass_transfer_limit"
+    assert res_zero.budget.max_o2_flux_rel_residual < 1e-12
+    assert np.all(res_zero.scalars["apparent_current_a_per_m2"] == 0.0)
+
+    # Bypass 3: mid-run ice blockage drives transition from target tracking to O2 mass-transfer limit
+    res_block = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=30.0,
+            dt_s=0.5,
+            temperature_k=253.15,
+            lambda_init=10.0,
+            reaction_mode="galvanostatic",
+            target_current_a_per_m2=6000.0,
+            k_li_freeze_per_s=4.0,
+            min_active_pt_ratio=0.0,
+            stop_on_o2_limit=True,
+        ),
+    )
+    assert res_block.budget.max_o2_flux_rel_residual < 1e-10
+    assert res_block.budget.water_rel_residual < 1e-12
+    assert res_block.termination.classification == "physical"
+
+
+def test_dynamic_pnm_decoupled_melting_gate_preserves_subzero_ice() -> None:
+    """Supercooling trigger in dynamic PNM never melts existing ice below T_f, then melts above T_f."""
+    net = build_cl_standard(n_pores=160, seed=53)
+
+    def temp_profile(t_s: float) -> float:
+        if t_s < 4.0:
+            return 258.15  # deep freeze below supercooling threshold
+        if t_s < 8.0:
+            return 270.65  # subzero (-2.5 C), above supercooling trigger (-5 C), below T_f
+        return 283.15  # warm (+10 C), above T_f -> melt
+
+    res = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=12.0,
+            dt_s=0.5,
+            temperature_k=temp_profile,
+            lambda_init=8.0,
+            orr_rate_const_m_per_s=6.0e-6,
+            nucleation_mode="supercooling_trigger",
+            supercooling_threshold_k=5.0,
+            use_gibbs_thomson=False,
+            k_li_freeze_per_s=3.0,
+            k_li_melt_per_s=3.0,
+            min_active_pt_ratio=0.0,
+        ),
+    )
+    t = res.times_s
+    s_i = res.scalars["ice_saturation_cl"]
+    idx_4 = int(np.argmin(np.abs(t - 4.0)))
+    idx_8 = int(np.argmin(np.abs(t - 8.0)))
+    assert s_i[idx_4] > 0.05
+    # Ice must NOT melt during [4 s, 8 s] at 270.65 K (< 273.15 K)
+    assert s_i[idx_8] >= s_i[idx_4] - 1e-6
+    # Ice MUST melt after warming to 283.15 K
+    assert s_i[-1] < 0.25 * s_i[idx_8]
+    assert res.budget.water_rel_residual < 1e-12

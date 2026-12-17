@@ -90,7 +90,8 @@ class MacroSolver:
             alg_fn,
             {
                 "linear_solver": opts.linear_solver,
-                "abstol": 1.0e-12,
+                "abstol": 1.0e-8,
+                "abstolStep": 1.0e-12,
                 "max_iter": 100,
                 "line_search": True,
                 "error_on_fail": True,
@@ -494,7 +495,7 @@ def _build_budget_report(
 
 
 def solve_macro(
-    preset: str = "huo2019",
+    preset: str = "standard",
     *,
     t_end_s: float = 300.0,
     overrides: dict[str, Any] | None = None,

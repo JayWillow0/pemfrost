@@ -20,6 +20,7 @@ def build_cl_standard(
     ly_m: float = 2.0e-5,
     thickness_m: float = 1.0e-5,
     porosity: float = 0.35,
+    ionomer_volume_fraction: float = 0.23,
     contact_angle_deg: float = 100.0,
     contact_angle_std_deg: float = 10.0,
     mean_coordination: float = 6.0,
@@ -57,6 +58,7 @@ def build_cl_standard(
         mean_coordination=mean_coordination,
         is_catalyst_layer=True,
         ionomer_thickness_m=5.0e-9,
+        ionomer_volume_fraction=ionomer_volume_fraction,
         pt_coverage_fraction=0.45,
     )
     return generate_network(
@@ -78,6 +80,7 @@ def build_cl_mpl_composite(
     cl_thickness_m: float = 1.0e-5,
     mpl_thickness_m: float = 2.0e-5,
     cl_porosity: float = 0.35,
+    cl_ionomer_volume_fraction: float = 0.23,
     mpl_porosity: float = 0.45,
     cl_contact_angle_deg: float = 100.0,
     mpl_contact_angle_deg: float = 150.0,
@@ -116,6 +119,7 @@ def build_cl_mpl_composite(
         mean_coordination=mean_coordination,
         is_catalyst_layer=True,
         ionomer_thickness_m=5.0e-9,
+        ionomer_volume_fraction=cl_ionomer_volume_fraction,
         pt_coverage_fraction=0.45,
     )
     mpl_layer = MicroLayerSpec(
@@ -140,6 +144,7 @@ def build_cl_mpl_composite(
         mean_coordination=mean_coordination,
         is_catalyst_layer=False,
         ionomer_thickness_m=0.0,
+        ionomer_volume_fraction=0.0,
         pt_coverage_fraction=0.0,
         crack_fraction=mpl_crack_fraction,
         crack_radius_m=4.0e-7,
