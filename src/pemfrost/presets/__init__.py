@@ -12,6 +12,7 @@ from pemfrost.presets.macro_presets import (
     preset_standard,
     preset_standard_calibrated,
     preset_standard_literal,
+    preset_tajiri2007_minus20c_calibrated,
     preset_tajiri2007_supercooled,
 )
 from pemfrost.presets.schema import build_default_specs
@@ -27,5 +28,6 @@ __all__ = [
     "preset_standard",
     "preset_standard_calibrated",
     "preset_standard_literal",
+    "preset_tajiri2007_minus20c_calibrated",
     "preset_tajiri2007_supercooled",
 ]

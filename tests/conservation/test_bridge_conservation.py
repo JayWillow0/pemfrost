@@ -23,7 +23,7 @@ def test_end_to_end_bridged_macro_cold_start_conservation() -> None:
     )
     table = homogenize_effective_properties(sweep, n_grid=15, n_pc_grid=21)
 
-    for preset_name, lam_init in (("standard", 6.5), ("huo2019", 5.0)):
+    for preset_name, lam_init in (("standard", 6.5), ("huo2019", 4.0)):
         base_preset = load_preset(preset_name)
         bundle = to_macro_closures(
             table,

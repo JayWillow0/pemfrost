@@ -202,12 +202,22 @@ def build_default_specs() -> dict[str, ParameterSpec]:
         ParameterSpec(
             key="gas.diffusivity.vapor",
             unit="m^2/s",
-            description="Binary molecular diffusivity of water vapor in gas.",
+            description="Binary molecular diffusivity of water vapor in cathode gas (H2O-N2/O2).",
             default="power_law",
             bounds=(1e-8, 1e-2),
             source="Jiao & Li 2009 (T_ref = 353.15 K)",
             tag="shared",
             category="gas.diffusivity.vapor",
+        ),
+        ParameterSpec(
+            key="gas.diffusivity.vapor_anode",
+            unit="m^2/s",
+            description="Binary molecular diffusivity of water vapor in anode gas (H2O-H2).",
+            default="cathode_match",
+            bounds=(1e-8, 1e-2),
+            source="assumption (cathode-matched default; use power_law or power_law_huo2019 for H2O-H2)",
+            tag="shared",
+            category="gas.diffusivity.vapor_anode",
         ),
         ParameterSpec(
             key="gas.effective_diffusivity_factor",
@@ -398,7 +408,7 @@ def build_default_specs() -> dict[str, ParameterSpec]:
             description="Anode volumetric reference exchange current density.",
             default=1.0e8,
             bounds=(1.0, 1e12),
-            source="Huo et al. 2019 Table 2",
+            source="Jiao & Li 2009 Table 1 / assumption (not published in Huo 2019)",
             tag="shared",
         ),
         ParameterSpec(
@@ -407,7 +417,7 @@ def build_default_specs() -> dict[str, ParameterSpec]:
             description="Cathode volumetric reference exchange current density.",
             default=1.0e4,
             bounds=(1e-4, 1e9),
-            source="Huo et al. 2019 Table 2",
+            source="Jiao & Li 2009 Table 1 / assumption (not published in Huo 2019)",
             tag="shared",
         ),
         ParameterSpec(
@@ -416,7 +426,7 @@ def build_default_specs() -> dict[str, ParameterSpec]:
             description="Anode reference H2 molar concentration.",
             default=40.88,
             bounds=(0.1, 1000.0),
-            source="Huo et al. 2019",
+            source="Jiao & Li 2009 (1 atm, 298.15 K) / assumption",
             tag="shared",
         ),
         ParameterSpec(
@@ -425,7 +435,7 @@ def build_default_specs() -> dict[str, ParameterSpec]:
             description="Cathode reference O2 molar concentration.",
             default=40.88,
             bounds=(0.1, 1000.0),
-            source="Huo et al. 2019",
+            source="Jiao & Li 2009 (1 atm, 298.15 K) / assumption",
             tag="shared",
         ),
         ParameterSpec(
@@ -434,7 +444,7 @@ def build_default_specs() -> dict[str, ParameterSpec]:
             description="Anode H2 reaction order.",
             default=0.5,
             bounds=(0.0, 2.0),
-            source="Huo et al. 2019",
+            source="Jiao & Li 2009 / assumption",
             tag="shared",
         ),
         ParameterSpec(
@@ -443,7 +453,7 @@ def build_default_specs() -> dict[str, ParameterSpec]:
             description="Cathode O2 reaction order.",
             default=1.0,
             bounds=(0.0, 2.0),
-            source="Huo et al. 2019",
+            source="Jiao & Li 2009 / assumption",
             tag="shared",
         ),
         ParameterSpec(
@@ -452,7 +462,7 @@ def build_default_specs() -> dict[str, ParameterSpec]:
             description="Anode HOR activation energy.",
             default=10000.0,
             bounds=(0.0, 2e5),
-            source="Huo et al. 2019",
+            source="Jiao & Li 2009 / assumption",
             tag="shared",
         ),
         ParameterSpec(
@@ -461,7 +471,7 @@ def build_default_specs() -> dict[str, ParameterSpec]:
             description="Cathode ORR activation energy.",
             default=67000.0,
             bounds=(0.0, 2e5),
-            source="Huo et al. 2019 / Parthasarathy 1992",
+            source="Parthasarathy et al. 1992 / Jiao & Li 2009",
             tag="shared",
         ),
         ParameterSpec(
@@ -470,7 +480,7 @@ def build_default_specs() -> dict[str, ParameterSpec]:
             description="Reference temperature for exchange current densities.",
             default=353.15,
             bounds=(200.0, 400.0),
-            source="Huo et al. 2019",
+            source="Jiao & Li 2009 (353.15 K) / assumption",
             tag="shared",
         ),
         ParameterSpec(
@@ -479,7 +489,7 @@ def build_default_specs() -> dict[str, ParameterSpec]:
             description="Anode effective charge transfer coefficient (n*alpha_a).",
             default=1.0,
             bounds=(0.05, 4.0),
-            source="Jiao & Li 2009 / Huo et al. 2019",
+            source="Jiao & Li 2009 (n*alpha_a = 1.0)",
             tag="shared",
         ),
         ParameterSpec(
@@ -488,7 +498,7 @@ def build_default_specs() -> dict[str, ParameterSpec]:
             description="Cathode effective charge transfer coefficient (n*alpha_c).",
             default=1.0,
             bounds=(0.05, 4.0),
-            source="Jiao & Li 2009 / Huo et al. 2019",
+            source="Jiao & Li 2009 (n*alpha_c = 1.0; Huo 2019 lists alpha = 0.5)",
             tag="shared",
         ),
         ParameterSpec(
@@ -661,7 +671,7 @@ def build_default_specs() -> dict[str, ParameterSpec]:
             description="External endplate convective heat transfer coefficient.",
             default=100.0,
             bounds=(0.0, 1e5),
-            source="Huo et al. 2019 Table 1",
+            source="Huo et al. 2019 Table 5",
             tag="macro",
         ),
         # ------------------------------------------------------------------

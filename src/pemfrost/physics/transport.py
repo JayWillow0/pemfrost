@@ -24,6 +24,7 @@ _D0_JIAO: dict[str, float] = {
     "o2": 2.652e-5,
     "n2": 2.652e-5,
     "vapor": 2.982e-5,
+    "vapor_anode": 1.055e-4,
 }
 
 # Reference diffusivities at T_ref = 333.15 K, P_ref = 101325 Pa
@@ -34,6 +35,7 @@ _D0_HUO_TABLE3: dict[str, float] = {
     "o2": 2.652e-5,
     "n2": 2.652e-5,
     "vapor": 2.982e-5,
+    "vapor_anode": 1.055e-4,
 }
 
 # Fuller atomic diffusion volumes [cm^3/mol] and molar masses [g/mol]
@@ -121,6 +123,18 @@ def d_vapor_power_law(temperature_k: Any, pressure_pa: Any, params: Any = None) 
     return gas_diffusivity_power_law("vapor", temperature_k, pressure_pa)
 
 
+@register_correlation("gas.diffusivity.vapor_anode", "cathode_match")
+def d_vapor_anode_cathode_match(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    """Anode water vapor diffusivity matching cathode H2O-N2 power law (single-vapor compatibility)."""
+    return gas_diffusivity_power_law("vapor", temperature_k, pressure_pa)
+
+
+@register_correlation("gas.diffusivity.vapor_anode", "power_law")
+def d_vapor_anode_power_law(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    """Binary H2O-H2 anode water vapor diffusivity with ``T_ref = 353.15 K`` [m^2/s]."""
+    return gas_diffusivity_power_law("vapor_anode", temperature_k, pressure_pa)
+
+
 @register_correlation("gas.diffusivity.h2", "power_law_huo2019")
 def d_h2_power_law_huo2019(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
     """Huo et al. (2019) Table 3 H2 diffusivity with ``T_ref = 333.15 K`` [m^2/s]."""
@@ -157,6 +171,20 @@ def d_vapor_power_law_huo2019(temperature_k: Any, pressure_pa: Any, params: Any 
     )
 
 
+@register_correlation("gas.diffusivity.vapor_anode", "power_law_huo2019")
+def d_vapor_anode_power_law_huo2019(
+    temperature_k: Any, pressure_pa: Any, params: Any = None
+) -> Any:
+    """Huo et al. (2019) Table 3 anode H2O-H2 vapor diffusivity with ``T_ref = 333.15 K`` [m^2/s]."""
+    return gas_diffusivity_power_law(
+        "vapor_anode",
+        temperature_k,
+        pressure_pa,
+        d0_m2_per_s=_D0_HUO_TABLE3["vapor_anode"],
+        t_ref_k=_REF_T_DIFF_HUO,
+    )
+
+
 @register_correlation("gas.diffusivity.h2", "fuller")
 def d_h2_fuller(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
     return gas_diffusivity_fuller("h2", "vapor", temperature_k, pressure_pa)
@@ -175,6 +203,11 @@ def d_n2_fuller(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any
 @register_correlation("gas.diffusivity.vapor", "fuller")
 def d_vapor_fuller(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
     return gas_diffusivity_fuller("vapor", "n2", temperature_k, pressure_pa)
+
+
+@register_correlation("gas.diffusivity.vapor_anode", "fuller")
+def d_vapor_anode_fuller(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    return gas_diffusivity_fuller("vapor", "h2", temperature_k, pressure_pa)
 
 
 # ---------------------------------------------------------------------------

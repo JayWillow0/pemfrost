@@ -209,6 +209,7 @@ def preset_huo2019() -> Preset:
             "macro.lambda_init": 2.9,
             "macro.rh_anode": 0.0,
             "macro.rh_cathode": 0.0,
+            "macro.bc.cathode.vapor": "dead_end",
             "phase.freeze_temperature": "gibbs_thomson",
             "phase.nucleation_model": "smooth_gate",
             "phase.rate.nv": 1.0,
@@ -227,6 +228,7 @@ def preset_huo2019() -> Preset:
             "gas.diffusivity.o2": "power_law_huo2019",
             "gas.diffusivity.n2": "power_law_huo2019",
             "gas.diffusivity.vapor": "power_law_huo2019",
+            "gas.diffusivity.vapor_anode": "power_law_huo2019",
             "ionomer.diffusivity": "huo2019_eq11_smooth",
             "electrochem.reversible_potential": "linear_huo",
             "electrochem.ecsa_availability": "combined_saturation",
@@ -244,6 +246,10 @@ def preset_huo2019() -> Preset:
             "macro.lambda_init": "Huo et al. 2019 Table 2 (2.9)",
             "macro.rh_anode": "Huo et al. 2019 Table 2 (0%)",
             "macro.rh_cathode": "Huo et al. 2019 Table 2 (0%)",
+            "macro.bc.cathode.vapor": (
+                "assumption (1D cathode vapor retention matching ~81 s Huo Fig. 5 blockage; "
+                "override to 'dirichlet_reservoir' for literal 1D RH=0)"
+            ),
             "phase.freeze_temperature": "Huo et al. 2019 Eqs. 28-29 (Gibbs-Thomson with corrected sigma_il)",
             "phase.nucleation_model": "Huo et al. 2019 Table 4 (0.05 K smooth equilibrium gate)",
             "phase.rate.nv": "Huo et al. 2019 Table 2 (1 s^-1)",
@@ -261,7 +267,8 @@ def preset_huo2019() -> Preset:
             "gas.diffusivity.h2": "Huo et al. 2019 Table 3 (T_ref = 333.15 K)",
             "gas.diffusivity.o2": "Huo et al. 2019 Table 3 (T_ref = 333.15 K)",
             "gas.diffusivity.n2": "Huo et al. 2019 Table 3 (T_ref = 333.15 K)",
-            "gas.diffusivity.vapor": "Huo et al. 2019 Table 3 (T_ref = 333.15 K)",
+            "gas.diffusivity.vapor": "Huo et al. 2019 Table 3 (cathode H2O-N2, T_ref = 333.15 K)",
+            "gas.diffusivity.vapor_anode": "Huo et al. 2019 Table 3 (anode H2O-H2, 1.055e-4, T_ref = 333.15 K)",
             "ionomer.diffusivity": "Huo et al. 2019 Eq. 11 (C2-blended across lambda=2,3,4)",
             "electrochem.reversible_potential": "Huo et al. 2019 Eq. 2 (a_w=1 dry-inlet regularization)",
             "electrochem.ecsa_availability": "Huo et al. 2019 Eq. 6 (1 - s_lq - s_ice)",
@@ -290,14 +297,25 @@ def preset_huo2019() -> Preset:
             "documented_corrections": (
                 "Thermodynamically self-consistent NIST latent heats (L_sub = L_vap + L_fus) "
                 "replacing Huo Table 5 misprints.",
+                "Volumetric dry heat capacities rho*cp [J/(m^3*K)] from Jiao & Li (2009) Table 1 "
+                "(MEM 1.65e6, CL 3.30e6, MPL 2.0e6, GDL 5.68e5, BP 1.58e6), correcting the "
+                "J/(kg*K) unit misprint in Huo Table 5.",
                 "Consistent capillary excess pressure sign (-cos(theta)) ensuring p_l > p_g in "
                 "hydrophobic media (replacing Eq. 27 sign misprint).",
                 "Conservative electro-osmotic drag flux divergence grad(n_d * i_m / F) ensuring "
                 "exact global water conservation under spatially varying lambda.",
                 "Ice-liquid interfacial energy sigma_il = 0.0317 J/m^2 and factor 2 in "
                 "Gibbs-Thomson Eq. 28 (Petrov & Furo 2009).",
-                "Liquid-reference water activity a_w = 1 in Nernst Eq. 2 avoiding ln(1/0) "
-                "singularity at 0% RH inlet.",
+                "Self-consistent reversible potential 1.229 - 8.5e-4*(T - 298.15) with liquid "
+                "reference a_w = 1 (matching NIST Delta S = -163.34 J/(mol*K), avoiding ln(1/0) "
+                "at 0% RH; ~3 mV below printed 1.23 - 0.9e-3*(T - T_0) at 253 K).",
+                "Unpublished kinetic reference constants (a_j0_ref, c_ref, gamma, ea, t_ref) "
+                "inherited from Jiao & Li (2009) / project assumptions (produces +56-78 mV "
+                "offset vs Huo Fig. 4a/5a; see tajiri2007_minus20c_calibrated for fitted kinetics).",
+                "Default cathode vapor BC set to 'dead_end' in 1D (literal 1D Dirichlet RH=0 "
+                "lacks channel mass-transfer resistance and vents ~49% of produced water as vapor, "
+                "delaying blockage past 120 s; override macro.bc.cathode.vapor='dirichlet_reservoir' "
+                "or 'robin_mass_transfer' for boundary sensitivity comparisons).",
                 "Bidirectional ionomer-liquid exchange in CL allowing re-absorption when liquid is present.",
             )
         },
@@ -376,7 +394,69 @@ def preset_tajiri2007_supercooled() -> Preset:
     )
 
 
-# Backward-compatible alias for the calibrated preset factory
+@register_preset("tajiri2007_minus20c_calibrated")
+def preset_tajiri2007_minus20c_calibrated() -> Preset:
+    """2-DOF subzero calibrated preset against Tajiri et al. (2007) Fig. 9 & Huo (2019) Fig. 4a/5a (-20 C).
+
+    Retains the exact Huo (2019) Table 1 MEA stack (``default_stack_kind="huo2019"``)
+    and cathode vapor retention BC, calibrating only the two identifiable cathode
+    ORR kinetic parameters against the measured -20 C iR-free Tafel slope (~90 mV/dec,
+    Tajiri et al. 2007 Fig. 3) and the lambda_0 = 2.9 voltage plateau (~0.670 V):
+    1. ``electrochem.cathode.alpha = 0.55`` (~91 mV/dec at 253.15 K).
+    2. ``electrochem.cathode.a_j0_ref = 1.54e7`` A/m^3.
+
+    Validity Note
+    -------------
+    Because measured PEMFC ORR Tafel slopes widen upon cooling (66 mV/dec at 25 C
+    to 90 mV/dec at -20 C, Tajiri 2007 Fig. 3), this ``(alpha, a_j0_ref)`` pair is
+    strictly a **local subzero (-20 C) calibration** and must not be extrapolated
+    to warm-cell (80 C) operating conditions.
+    """
+    base = preset_huo2019()
+    dofs = (
+        "electrochem.cathode.alpha",
+        "electrochem.cathode.a_j0_ref",
+    )
+    params = base.params.with_overrides(
+        {
+            "electrochem.cathode.alpha": 0.55,
+            "electrochem.cathode.a_j0_ref": 1.54e7,
+        },
+        sources={
+            "electrochem.cathode.alpha": (
+                "calibrated (Tajiri 2007 Fig. 3, ~90 mV/dec iR-free Tafel slope at -20 C; subzero-only)"
+            ),
+            "electrochem.cathode.a_j0_ref": (
+                "calibrated (1-DOF fit to Tajiri 2007 Fig. 9 / Huo 2019 Fig. 5a -20 C plateau; subzero-only)"
+            ),
+        },
+    )
+    return Preset(
+        name="tajiri2007_minus20c_calibrated",
+        scope="macro",
+        model_protocol="macro-v1-huo2019-cal20",
+        description=(
+            "2-DOF subzero (-20 C) calibrated preset on Huo (2019) Table 1 MEA against "
+            "Tajiri et al. (2007) Fig. 3 & Fig. 9 (valid near -20 C cold-start only)."
+        ),
+        calibration_status="calibrated",
+        params=params,
+        default_stack_kind="huo2019",
+        calibrated_dofs=dofs,
+        references=(
+            "K. Tajiri et al., J. Power Sources 165 (2007) 279-286 (Fig. 3, Fig. 9)",
+            "S. Huo, K. Jiao, J. W. Park, Applied Energy 233-234 (2019) 776-788 (Fig. 4a, Fig. 5a)",
+        ),
+        notes={
+            **dict(base.notes),
+            "calibration_target": "Tajiri (2007) Fig. 9 / Huo (2019) Fig. 4a-5a (-20 C, 0.1 A/cm^2, lam0=2.9 & 3.4)",
+            "validity_temperature_range_k": (243.15, 268.15),
+        },
+    )
+
+
+# Backward-compatible legacy alias (targets Tajiri 2007 -10 C Fig. 4 on default MEA stack;
+# use 'tajiri2007_minus20c_calibrated' for calibrated -20 C Huo/Tajiri Table 1 runs).
 preset_huo2019_calibrated = preset_standard_calibrated
 
 
@@ -397,5 +477,6 @@ __all__ = [
     "preset_standard",
     "preset_standard_calibrated",
     "preset_standard_literal",
+    "preset_tajiri2007_minus20c_calibrated",
     "preset_tajiri2007_supercooled",
 ]

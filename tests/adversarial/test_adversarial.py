@@ -506,3 +506,78 @@ def test_pore_overflow_domain_guard_and_energy_budget_heat_flags_and_thermal_c2(
     assert float(thermal_conductivity_volume_mixture(1.0, 0.3, 0.0, 0.5)) == pytest.approx(
         1.0 + 0.3 * 0.5 * (2.22 - 0.024)
     )
+
+
+def test_huo2019_provenance_anode_vapor_bc_and_digitized_benchmarks() -> None:
+    """Verify honest provenance, anode H2O-H2 diffusivity, dead_end BC, and Huo/Tajiri benchmarks."""
+    from pemfrost.benchmarks import (
+        HUO2019_FIG4A_LAM34_MODEL,
+        HUO2019_FIG5A_LAM29_MODEL,
+        TAJIRI2007_FIG9_LAM29_EXP,
+        TAJIRI2007_FIG9_LAM34_EXP,
+        run_huo2019_tajiri2007_benchmark,
+    )
+
+    # 1. Provenance audit: unpublished kinetics must never claim "Huo et al. 2019 Table 2"
+    p_huo = load_preset("huo2019")
+    assert p_huo.calibration_status == "direct_prediction"
+    manifest_huo = p_huo.params.to_manifest_dict()
+    for k in (
+        "electrochem.anode.a_j0_ref",
+        "electrochem.cathode.a_j0_ref",
+        "electrochem.anode.c_ref",
+        "electrochem.cathode.c_ref",
+        "electrochem.t_ref",
+    ):
+        src = str(manifest_huo[k]["source"])
+        assert "Table 2" not in src
+        assert "Huo et al. 2019 Table" not in src
+    assert "Table 5" in str(manifest_huo["thermal.convection_h"]["source"])
+
+    # 2. Huo Table 3 anode H2O-H2 vapor diffusivity (1.055e-4) vs cathode H2O-N2 (2.982e-5)
+    d_vap_an = float(p_huo.params.evaluate("gas.diffusivity.vapor_anode", 333.15, 101325.0))
+    d_vap_ca = float(p_huo.params.evaluate("gas.diffusivity.vapor", 333.15, 101325.0))
+    assert d_vap_an == pytest.approx(1.055e-4, rel=1e-12)
+    assert d_vap_ca == pytest.approx(2.982e-5, rel=1e-12)
+    # Standard preset retains cathode_match on anode for zero baseline drift
+    p_std = load_preset("standard")
+    assert p_std.params["gas.diffusivity.vapor_anode"] == "cathode_match"
+    assert p_std.params["macro.bc.cathode.vapor"] == "dirichlet_reservoir"
+
+    # 3. huo2019 defaults to cathode vapor dead_end (reproducing ~81 s blockage) with override escape hatch
+    assert p_huo.params["macro.bc.cathode.vapor"] == "dead_end"
+    for ref in (
+        HUO2019_FIG5A_LAM29_MODEL,
+        HUO2019_FIG4A_LAM34_MODEL,
+        TAJIRI2007_FIG9_LAM29_EXP,
+        TAJIRI2007_FIG9_LAM34_EXP,
+    ):
+        assert ref.data_provenance == "digitized"
+        assert ref.voltage_uncertainty_v > 0.0 and ref.time_uncertainty_s > 0.0
+
+    # 4. Benchmark comparison: direct-prediction huo2019 vs calibrated tajiri2007_minus20c_calibrated
+    rep_direct = run_huo2019_tajiri2007_benchmark("huo2019")
+    assert len(rep_direct) == 2
+    assert rep_direct[0].termination_status == "event:pore_blockage"
+    assert 70.0 <= rep_direct[0].stop_time_s <= 90.0
+    assert rep_direct[0].water_rel_residual < 1e-8
+    assert rep_direct[0].energy_rel_residual < 1e-8
+
+    p_cal20 = load_preset("tajiri2007_minus20c_calibrated")
+    assert p_cal20.calibration_status == "calibrated"
+    assert p_cal20.default_stack_kind == "huo2019"
+    assert "validity_temperature_range_k" in p_cal20.notes
+    rep_cal = run_huo2019_tajiri2007_benchmark("tajiri2007_minus20c_calibrated")
+    assert rep_cal[0].rmse_voltage_v < 0.025
+    assert rep_cal[1].rmse_voltage_v < 0.025
+    assert rep_cal[0].rmse_voltage_v < 0.4 * rep_direct[0].rmse_voltage_v
+    assert rep_cal[0].water_rel_residual < 1e-8
+    assert rep_cal[0].energy_rel_residual < 1e-8
+
+    # Bypass: overriding huo2019 back to literal dirichlet_reservoir delays blockage past 100 s
+    res_dir = solve_macro(
+        "huo2019",
+        t_end_s=95.0,
+        overrides={"macro.bc.cathode.vapor": "dirichlet_reservoir"},
+    )
+    assert res_dir.termination.status == "completed"

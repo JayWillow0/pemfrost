@@ -572,7 +572,10 @@ class MacroModel:
                     float(s.r_pore_m[j]),
                     p,
                 )
-                d_v_mol = p.evaluate("gas.diffusivity.vapor", tj, p_for_diff, p)
+                if s.has_anode_gas[j]:
+                    d_v_mol = p.evaluate("gas.diffusivity.vapor_anode", tj, p_for_diff, p)
+                else:
+                    d_v_mol = p.evaluate("gas.diffusivity.vapor", tj, p_for_diff, p)
                 if knudsen_mode == "bosanquet":
                     d_v_mol = bosanquet_diffusivity(d_v_mol, float(s.r_pore_m[j]), tj, M_H2O)
                 d_v_eff[j] = d_eff_factor[j] * d_v_mol

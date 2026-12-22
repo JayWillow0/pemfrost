@@ -361,15 +361,21 @@ class LayerStack:
         """Build the strict Huo, Jiao & Park (2019) Table 1 & Table 5 11-layer MEA stack.
 
         Parameters follow Huo, Jiao & Park (*Applied Energy* 233–234, 2019, 776–788):
-        - Thicknesses (Table 1): BP 2000 um (split 1000+1000 um), GDL 270 um,
-          MPL 30 um, CL 10 um, membrane 30 um.
+        - Thicknesses (Table 1): BP 2000 um (modeled as 1000 um EP + 1000 um BP
+          solid thermal mass; the 1000 um flow-channel gas domain is represented
+          through channel boundary conditions), GDL 270 um, MPL 30 um, CL 10 um,
+          membrane 30 um.
         - Ionomer volume fraction in CL (Table 1): ``omega_ion = 0.40``.
         - Porosities (Table 1): GDL 0.60, MPL 0.40, CL 0.30.
         - Contact angles (Table 1): GDL 120 deg, MPL 150 deg, CL 100 deg.
         - Intrinsic permeabilities (Table 1): GDL 6.2e-12, MPL 6.2e-12, CL 6.2e-13 m^2.
         - Electrical conductivities (Table 1): BP 20000, GDL/MPL/CL 300 S/m.
         - Intrinsic thermal conductivities (Table 5): MEM 0.95, CL/MPL/GDL 1.0, BP 20.0 W/(m*K).
-        - Characteristic CL pore radius: 12 nm (24 nm mean diameter, Zang et al. 2023 citing Huo 2019).
+        - Volumetric dry heat capacities (Jiao & Li 2009 Table 1, correcting the
+          Huo Table 5 J/(kg*K) unit misprint): MEM 1.65e6 (1980*833), CL 3.30e6,
+          MPL 2.0e6, GDL 5.68e5, BP 1.58e6 J/(m^3*K).
+        - Characteristic CL pore radius: 12 nm (24 nm mean diameter, Zang et al. 2023 citing Huo 2019);
+          MPL (150 nm) and GDL (5 um) pore radii are project assumptions.
         """
         cl_a_grade: GradingMode = "to_right" if cl_grading_ratio > 1.0 else "uniform"
         cl_c_grade: GradingMode = "to_left" if cl_grading_ratio > 1.0 else "uniform"
