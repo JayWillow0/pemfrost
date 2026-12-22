@@ -60,11 +60,11 @@ def main() -> None:
         temperature_k=273.15 + args.temp_c,
         lambda_init=5.5,
         reaction_mode="kinetics",
-        orr_rate_const_m_per_s=1.8e-4,
+        orr_rate_const_m_per_s=1.2e-5,
         k_li_freeze_per_s=1.2,
         tpb_model="volume_saturation",
         tpb_beta_ice=args.beta_ice,
-        snapshot_times_s=(0.0, 4.0, 15.0, 60.0),
+        snapshot_times_s=(0.0, 3.5, 14.0, 35.0),
         compute_d_eff_every=1,
     )
     print(f"Running transient dynamic PNM at T = {args.temp_c:.1f} degC...")
