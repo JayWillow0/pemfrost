@@ -121,7 +121,7 @@ def main() -> None:
             picard_max_iter=8,
             picard_tol=1e-3,
             zero_ice_calibration_mode="relative_to_dry",
-            snapshot_times_s=(0.0, 30.0, 60.0, args.t_end),
+            snapshot_times_s=(0.0, 60.0, 75.0, args.t_end),
         ),
         solver_options=opts,
     )
