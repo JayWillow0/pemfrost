@@ -125,7 +125,9 @@ def d_vapor_power_law(temperature_k: Any, pressure_pa: Any, params: Any = None) 
 
 @register_correlation("gas.diffusivity.vapor_anode", "cathode_match")
 def d_vapor_anode_cathode_match(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
-    """Anode water vapor diffusivity matching cathode H2O-N2 power law (single-vapor compatibility)."""
+    """Anode water vapor diffusivity matching cathode ``gas.diffusivity.vapor``."""
+    if params is not None and hasattr(params, "evaluate"):
+        return params.evaluate("gas.diffusivity.vapor", temperature_k, pressure_pa, params)
     return gas_diffusivity_power_law("vapor", temperature_k, pressure_pa)
 
 

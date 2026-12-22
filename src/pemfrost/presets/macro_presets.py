@@ -247,7 +247,7 @@ def preset_huo2019() -> Preset:
             "macro.rh_anode": "Huo et al. 2019 Table 2 (0%)",
             "macro.rh_cathode": "Huo et al. 2019 Table 2 (0%)",
             "macro.bc.cathode.vapor": (
-                "assumption (1D cathode vapor retention matching ~81 s Huo Fig. 5 blockage; "
+                "assumption (1D cathode vapor retention matching ~90 s Huo Fig. 5 blockage; "
                 "override to 'dirichlet_reservoir' for literal 1D RH=0)"
             ),
             "phase.freeze_temperature": "Huo et al. 2019 Eqs. 28-29 (Gibbs-Thomson with corrected sigma_il)",

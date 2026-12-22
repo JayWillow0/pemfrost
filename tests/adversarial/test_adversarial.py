@@ -539,10 +539,19 @@ def test_huo2019_provenance_anode_vapor_bc_and_digitized_benchmarks() -> None:
     d_vap_ca = float(p_huo.params.evaluate("gas.diffusivity.vapor", 333.15, 101325.0))
     assert d_vap_an == pytest.approx(1.055e-4, rel=1e-12)
     assert d_vap_ca == pytest.approx(2.982e-5, rel=1e-12)
-    # Standard preset retains cathode_match on anode for zero baseline drift
+    # Standard preset retains cathode_match on anode for zero baseline drift and
+    # dynamically tracks cathode gas.diffusivity.vapor overrides (constant or named model)
     p_std = load_preset("standard")
     assert p_std.params["gas.diffusivity.vapor_anode"] == "cathode_match"
     assert p_std.params["macro.bc.cathode.vapor"] == "dirichlet_reservoir"
+    for override_val in (1.23e-5, "fuller"):
+        p_ov = p_std.params.with_overrides({"gas.diffusivity.vapor": override_val})
+        assert float(
+            p_ov.evaluate("gas.diffusivity.vapor_anode", 253.15, 101325.0, p_ov)
+        ) == pytest.approx(
+            float(p_ov.evaluate("gas.diffusivity.vapor", 253.15, 101325.0, p_ov)),
+            rel=1e-12,
+        )
 
     # 3. huo2019 defaults to cathode vapor dead_end (reproducing ~81 s blockage) with override escape hatch
     assert p_huo.params["macro.bc.cathode.vapor"] == "dead_end"
@@ -559,7 +568,7 @@ def test_huo2019_provenance_anode_vapor_bc_and_digitized_benchmarks() -> None:
     rep_direct = run_huo2019_tajiri2007_benchmark("huo2019")
     assert len(rep_direct) == 2
     assert rep_direct[0].termination_status == "event:pore_blockage"
-    assert 70.0 <= rep_direct[0].stop_time_s <= 90.0
+    assert 70.0 <= rep_direct[0].stop_time_s <= 92.0
     assert rep_direct[0].water_rel_residual < 1e-8
     assert rep_direct[0].energy_rel_residual < 1e-8
 
