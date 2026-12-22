@@ -493,10 +493,13 @@ def test_micro_butler_volmer_kinetics_and_local_o2_series_resistance_bypasses() 
     r_icy = float(local_o2_series_resistance(5.0e-9, 10.0e-9, 263.15))
     r_warm = float(local_o2_series_resistance(5.0e-9, 0.0, 333.15))
     assert r_dry > 0.0
-    assert r_icy > r_dry  # ice film adds resistance
+    assert r_icy > 100.0 * r_dry  # 10 nm solid ice film dominates gas-basis local resistance
     assert r_dry > r_warm  # colder ionomer has lower O2 diffusivity -> higher resistance
     k_eff = float(effective_surface_reaction_velocity(1.0e2, r_icy))
     assert 0.0 < k_eff <= 1.0 / r_icy + 1e-12
+    # At cold-start ~0.1 A/cm^2 (k_surf ~ 3e-6 m/s), 10 nm solid ice strongly suppresses local ORR
+    k_eff_cs = float(effective_surface_reaction_velocity(3.0e-6, r_icy))
+    assert k_eff_cs < 0.4 * 3.0e-6
 
     net = build_cl_mpl_composite(n_pores_cl=160, n_pores_mpl=200, seed=71)
 
@@ -608,8 +611,34 @@ def test_micro_butler_volmer_kinetics_and_local_o2_series_resistance_bypasses() 
     assert res_lim_bv.budget.max_o2_flux_rel_residual < 1e-10
     assert res_lim_bv.budget.water_rel_residual < 1e-12
 
-    # Bypass 3: non-positive local O2 diffusivity or unsupported kinetics_mode raises ParameterError
+    # Bypass 3: non-positive local O2 ice permeability or unsupported kinetics_mode raises ParameterError
     with pytest.raises(ParameterError):
-        DynamicPNMConfig(local_d_o2_ice_m2_per_s=0.0)
+        DynamicPNMConfig(local_o2_ice_permeability_m2_per_s=0.0)
     with pytest.raises(ParameterError):
         DynamicPNMConfig(kinetics_mode="unknown")  # type: ignore[arg-type]
+
+    # Bypass 4: early-termination terminal snapshot must reuse actual BV/galvanostatic c_o2,
+    # never falling back to a decoy linear orr_rate_const_m_per_s.
+    res_snap = run_dynamic_pnm(
+        net,
+        DynamicPNMConfig(
+            t_end_s=10.0,
+            dt_s=0.5,
+            temperature_k=263.15,
+            reaction_mode="galvanostatic",
+            kinetics_mode="butler_volmer",
+            target_current_a_per_m2=1000.0,
+            orr_rate_const_m_per_s=1.0e-1,  # extreme decoy linear rate (must be ignored!)
+            voltage_cutoff_v=0.95,
+            snapshot_times_s=(0.0, 10.0),  # force early-termination terminal snapshot path
+        ),
+    )
+    assert res_snap.termination.status == "event:voltage_cutoff"
+    t_last = res_snap.times_s[-1]
+    assert t_last in res_snap.snapshots
+    snap_end = res_snap.snapshots[t_last]
+    # Under 1000 A/m^2 BV galvanostatic, CL O2 remains near GDL (>80% of c_o2_gdl),
+    # whereas the decoy k=0.1 m/s linear solve would deplete CL O2 to nearly 0.
+    cl_acc = net.region_mask("CL") & (snap_end.c_o2_pore > 0.0)
+    assert np.any(cl_acc)
+    assert float(np.mean(snap_end.c_o2_pore[cl_acc])) > 0.80 * snap_end.c_o2_gdl_mol_per_m3

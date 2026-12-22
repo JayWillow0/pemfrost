@@ -25,6 +25,7 @@ from pemfrost.micro.network import PorousNetwork
 
 PoreDistKind = Literal["bimodal", "truncated_gaussian", "lognormal", "empirical"]
 WettabilityKind = Literal["uniform", "normal", "mixed_bimodal"]
+BimodalTopology = Literal["agglomerate_backbone", "random_knn"]
 
 WettabilityCallable = Callable[
     [np.ndarray, np.ndarray, np.ndarray, np.random.Generator],
@@ -153,6 +154,7 @@ class MicroLayerSpec:
     wettability: WettabilitySpec = WettabilitySpec()
     mean_coordination: float = 6.0
     throat_aspect_range: tuple[float, float] = (0.45, 0.85)
+    bimodal_topology: BimodalTopology = "agglomerate_backbone"
     # CL electrochemistry / ionomer attributes (zero in MPL)
     is_catalyst_layer: bool = True
     ionomer_thickness_m: float = 5.0e-9
@@ -184,6 +186,11 @@ class MicroLayerSpec:
         if not (0.05 <= lo <= hi <= 1.0):
             raise ParameterError(
                 f"throat_aspect_range must satisfy 0.05 <= lo <= hi <= 1.0, got {(lo, hi)}."
+            )
+        if self.bimodal_topology not in ("agglomerate_backbone", "random_knn"):
+            raise ParameterError(
+                f"Unsupported bimodal_topology '{self.bimodal_topology}'; "
+                "expected 'agglomerate_backbone' or 'random_knn'."
             )
 
 
@@ -218,6 +225,111 @@ def _build_knn_throats(
         length = dists[:, 1:].ravel().astype(float)
 
     # Remove self-loops, canonicalize (p0 < p1), and deduplicate undirected edges
+    valid = src != dst
+    p0 = np.minimum(src[valid], dst[valid])
+    p1 = np.maximum(src[valid], dst[valid])
+    length = length[valid]
+
+    edge_keys = p0 * np.int64(n_p) + p1
+    _, unique_idx = np.unique(edge_keys, return_index=True)
+    conns = np.column_stack((p0[unique_idx], p1[unique_idx]))
+    lengths = np.maximum(length[unique_idx], 1.0e-12)
+    return conns, lengths
+
+
+def _query_nearest_between(
+    src_coords: np.ndarray,
+    dst_coords: np.ndarray,
+    k: int,
+    lx: float,
+    ly: float,
+    periodic_xy: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Query ``k`` nearest neighbors in ``dst_coords`` for each point in ``src_coords``."""
+    n_dst = int(dst_coords.shape[0])
+    k_eff = min(max(k, 1), n_dst)
+    if not periodic_xy:
+        tree = cKDTree(dst_coords)
+        dists, idxs = tree.query(src_coords, k=k_eff)
+    else:
+        shifts = [(sx * lx, sy * ly, 0.0) for sx in (-1.0, 0.0, 1.0) for sy in (-1.0, 0.0, 1.0)]
+        tiled = np.vstack([dst_coords + np.asarray(sh, dtype=float) for sh in shifts])
+        tree = cKDTree(tiled)
+        dists, idxs = tree.query(src_coords, k=k_eff)
+        idxs = np.asarray(idxs, dtype=np.int64) % n_dst
+    dists_2d = np.atleast_2d(dists)
+    idxs_2d = np.atleast_2d(idxs)
+    if dists_2d.shape[0] != src_coords.shape[0]:
+        dists_2d = dists_2d.reshape(src_coords.shape[0], k_eff)
+        idxs_2d = idxs_2d.reshape(src_coords.shape[0], k_eff)
+    return idxs_2d.astype(np.int64), dists_2d.astype(float)
+
+
+def _build_hierarchical_bimodal_throats(
+    coords: np.ndarray,
+    is_primary_branch: np.ndarray,
+    mean_coordination: float,
+    lx: float,
+    ly: float,
+    periodic_xy: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build agglomerate-backbone bimodal connectivity (secondary backbone + primary branches).
+
+    Secondary inter-agglomerate pores (and non-bimodal layers such as MPL) form
+    a continuous k-NN transport backbone, while primary intra-agglomerate
+    nanopores attach as local branches to their nearest backbone pores and
+    intra-agglomerate primary neighbors. Backbone, attachment, and
+    intra-agglomerate degrees all scale with ``mean_coordination`` so higher
+    coordination increases connectivity uniformly across both pore families
+    while preserving bimodal pore-size distributions and eliminating artificial
+    4 nm series bottlenecks along the through-plane gas pathway.
+    """
+    n_p = int(coords.shape[0])
+    backbone_idx = np.flatnonzero(~is_primary_branch)
+    primary_idx = np.flatnonzero(is_primary_branch)
+    if backbone_idx.size < 4 or primary_idx.size == 0:
+        k_fallback = max(3, int(round(0.75 * mean_coordination)))
+        return _build_knn_throats(coords, k_fallback, lx, ly, periodic_xy)
+
+    k_bb = max(3, int(round(0.65 * mean_coordination)))
+    k_attach = min(max(1, int(round(0.35 * mean_coordination))), int(backbone_idx.size))
+    k_pp = max(1, int(round(0.35 * mean_coordination)))
+
+    p0_parts: list[np.ndarray] = []
+    p1_parts: list[np.ndarray] = []
+    len_parts: list[np.ndarray] = []
+
+    # 1. Continuous backbone k-NN among secondary CL & MPL pores
+    bb_conns, bb_lens = _build_knn_throats(coords[backbone_idx], k_bb, lx, ly, periodic_xy)
+    p0_parts.append(backbone_idx[bb_conns[:, 0]])
+    p1_parts.append(backbone_idx[bb_conns[:, 1]])
+    len_parts.append(bb_lens)
+
+    # 2. Attach each primary intra-agglomerate pore to its nearest backbone pores
+    att_local, att_dists = _query_nearest_between(
+        coords[primary_idx], coords[backbone_idx], k_attach, lx, ly, periodic_xy
+    )
+    p0_parts.append(np.repeat(primary_idx, k_attach))
+    p1_parts.append(backbone_idx[att_local.ravel()])
+    len_parts.append(att_dists.ravel())
+
+    # 3. Connect each primary pore to nearest primary neighbors (intra-agglomerate coupling)
+    if primary_idx.size >= 2:
+        pr_conns, pr_lens = _build_knn_throats(
+            coords[primary_idx],
+            min(k_pp, int(primary_idx.size) - 1),
+            lx,
+            ly,
+            periodic_xy,
+        )
+        p0_parts.append(primary_idx[pr_conns[:, 0]])
+        p1_parts.append(primary_idx[pr_conns[:, 1]])
+        len_parts.append(pr_lens)
+
+    src = np.concatenate(p0_parts)
+    dst = np.concatenate(p1_parts)
+    length = np.concatenate(len_parts)
+
     valid = src != dst
     p0 = np.minimum(src[valid], dst[valid])
     p1 = np.maximum(src[valid], dst[valid])
@@ -279,6 +391,7 @@ def generate_network(
     pt_area_parts: list[np.ndarray] = []
     crack_pore_parts: list[np.ndarray] = []
     area_mult_parts: list[np.ndarray] = []
+    primary_branch_parts: list[np.ndarray] = []
 
     z_cursor = 0.0
     z_interfaces: list[float] = [0.0]
@@ -348,6 +461,12 @@ def generate_network(
         pt_area_parts.append(pt_l)
         crack_pore_parts.append(is_crack_l)
         area_mult_parts.append(area_mult_l)
+        if spec.pore_dist.kind == "bimodal" and spec.bimodal_topology == "agglomerate_backbone":
+            # Separate intra-agglomerate primary peak from inter-agglomerate secondary backbone
+            r_split = math.sqrt(spec.pore_dist.primary_mean_m * spec.pore_dist.secondary_mean_m)
+            primary_branch_parts.append((r_l < r_split) & (~is_crack_l))
+        else:
+            primary_branch_parts.append(np.zeros(n, dtype=bool))
 
         z_cursor += spec.thickness_m
         z_interfaces.append(z_cursor)
@@ -364,13 +483,24 @@ def generate_network(
     pore_pt_area = np.concatenate(pt_area_parts)
     pore_is_crack = np.concatenate(crack_pore_parts)
     pore_area_mult = np.concatenate(area_mult_parts)
+    pore_is_primary = np.concatenate(primary_branch_parts)
 
     # Choose k-NN degree so undirected mean coordination matches requested target
     mean_z_target = float(np.mean([spec.mean_coordination for spec in layers]))
-    k_nn = max(3, int(round(0.75 * mean_z_target)))
-    throat_conns, throat_length = _build_knn_throats(
-        pore_coords, k_neighbors=k_nn, lx=lx_m, ly=ly_m, periodic_xy=periodic_xy
-    )
+    if np.any(pore_is_primary):
+        throat_conns, throat_length = _build_hierarchical_bimodal_throats(
+            pore_coords,
+            pore_is_primary,
+            mean_coordination=mean_z_target,
+            lx=lx_m,
+            ly=ly_m,
+            periodic_xy=periodic_xy,
+        )
+    else:
+        k_nn = max(3, int(round(0.75 * mean_z_target)))
+        throat_conns, throat_length = _build_knn_throats(
+            pore_coords, k_neighbors=k_nn, lx=lx_m, ly=ly_m, periodic_xy=periodic_xy
+        )
 
     p0 = throat_conns[:, 0]
     p1 = throat_conns[:, 1]
@@ -448,6 +578,7 @@ def generate_network(
             "pore_wall_area_m2": pore_wall_area,
             "pt_area_m2": pore_pt_area,
             "is_crack": pore_is_crack,
+            "is_primary_pore": pore_is_primary,
         },
         throat_props={
             "contact_angle_rad": throat_theta,
@@ -458,5 +589,8 @@ def generate_network(
         domain_size_m=(lx_m, ly_m, lz_m),
         seed=seed,
         periodic_xy=periodic_xy,
-        metadata={"z_interfaces_m": tuple(z_interfaces)},
+        metadata={
+            "z_interfaces_m": tuple(z_interfaces),
+            "bimodal_topologies": tuple(s.bimodal_topology for s in layers),
+        },
     )

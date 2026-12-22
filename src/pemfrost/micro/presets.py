@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pemfrost.core.registry import register_preset
 from pemfrost.micro.generator import (
+    BimodalTopology,
     MicroLayerSpec,
     PoreSizeDistribution,
     WettabilitySpec,
@@ -24,6 +25,7 @@ def build_cl_standard(
     contact_angle_deg: float = 100.0,
     contact_angle_std_deg: float = 10.0,
     mean_coordination: float = 6.0,
+    bimodal_topology: BimodalTopology = "agglomerate_backbone",
     seed: int = 42,
     periodic_xy: bool = False,
 ) -> PorousNetwork:
@@ -56,6 +58,7 @@ def build_cl_standard(
             max_deg=150.0,
         ),
         mean_coordination=mean_coordination,
+        bimodal_topology=bimodal_topology,
         is_catalyst_layer=True,
         ionomer_thickness_m=5.0e-9,
         ionomer_volume_fraction=ionomer_volume_fraction,
@@ -86,6 +89,7 @@ def build_cl_mpl_composite(
     mpl_contact_angle_deg: float = 150.0,
     mpl_crack_fraction: float = 0.0,
     mean_coordination: float = 6.0,
+    bimodal_topology: BimodalTopology = "agglomerate_backbone",
     seed: int = 42,
     periodic_xy: bool = False,
 ) -> PorousNetwork:
@@ -117,6 +121,7 @@ def build_cl_mpl_composite(
             max_deg=145.0,
         ),
         mean_coordination=mean_coordination,
+        bimodal_topology=bimodal_topology,
         is_catalyst_layer=True,
         ionomer_thickness_m=5.0e-9,
         ionomer_volume_fraction=cl_ionomer_volume_fraction,

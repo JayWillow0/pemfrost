@@ -173,13 +173,14 @@ def local_o2_series_resistance(
     ea_d_ion_j_per_mol: float = 20000.0,
     t_ref_ion_k: float = 353.15,
     k_dis_m_per_s: float = 0.02,
-    d_o2_ice_m2_per_s: float = 1.0e-12,
+    o2_ice_permeability_m2_per_s: float = 1.0e-14,
 ) -> Any:
     """Local Pt-surface series O2 transport resistance (Henry + ionomer + ice film) [s/m].
 
     Combines gas-ionomer Henry partitioning, interfacial dissolution resistance,
     Fickian diffusion across the thin ionomer binder film, and optional annular
-    solid-ice film diffusion in series on a local Pt-surface basis:
+    solid-ice film permeation in series on a unified **gas-phase O2 concentration
+    basis** (local Pt surface-area basis):
 
     .. math::
         H_{\\text{dim}}(T) = \\frac{H_{\\text{O}_2}}{R T}, \\qquad
@@ -189,7 +190,16 @@ def local_o2_series_resistance(
     .. math::
         R_{\\text{local}} = H_{\\text{dim}}(T)
         \\left(\\frac{1}{k_{\\text{dis}}} + \\frac{\\delta_{\\text{ion}}}{D_{\\text{O}_2,\\text{ion}}(T)}\\right)
-        + \\frac{\\delta_{\\text{ice}}}{D_{\\text{O}_2,\\text{ice}}}
+        + \\frac{\\delta_{\\text{ice}}}{P_{\\text{O}_2,\\text{ice}}}
+
+    where :math:`P_{\\text{O}_2,\\text{ice}} = D_{\\text{O}_2,\\text{ice}} / H_{\\text{ice,dim}}`
+    is the gas-referenced effective O2 permeability of solid ice Ih [m^2/s]
+    (distinct from Nafion Henry partitioning because O2 solubility in crystalline
+    ice is far lower than in fluoropolymer ionomer). Note that dry ionomer +
+    interfacial resistance (~1500 s/m on Pt basis, ~15 s/m geometric) naturally
+    causes <1% O2 drop at low cold-start currents (0.1 A/cm^2) and becomes
+    limiting only at high current (>1 A/cm^2), whereas solid-ice film permeation
+    dominates local O2 starvation once annular ice grows on catalyst walls.
 
     Parameters
     ----------
@@ -213,9 +223,10 @@ def local_o2_series_resistance(
     k_dis_m_per_s : float
         Gas-ionomer interfacial O2 dissolution mass-transfer coefficient [m/s]
         (assumption: 0.02 m/s tuned to Greszler 2012 / Chen 2019 interfacial resistance).
-    d_o2_ice_m2_per_s : float
-        Effective O2 diffusivity through solid ice film [m^2/s]
-        (assumption: 1e-12 m^2/s tuned for cold-start annular ice film resistance).
+    o2_ice_permeability_m2_per_s : float
+        Gas-phase-referenced effective O2 permeability through solid ice film
+        :math:`D_{\\text{O}_2,\\text{ice}} / H_{\\text{ice,dim}}` [m^2/s]
+        (assumption: 1e-14 m^2/s tuned for cold-start annular ice film resistance).
 
     Returns
     -------
@@ -235,7 +246,7 @@ def local_o2_series_resistance(
     )
     r_int = h_dim / k_dis_m_per_s
     r_ion = h_dim * ops.maximum(delta_ion_m, 0.0) / d_ion
-    r_ice = ops.maximum(delta_ice_m, 0.0) / d_o2_ice_m2_per_s
+    r_ice = ops.maximum(delta_ice_m, 0.0) / o2_ice_permeability_m2_per_s
     return r_int + r_ion + r_ice
 
 

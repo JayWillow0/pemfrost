@@ -83,6 +83,8 @@ from pemfrost.physics.transport import (
     water_viscosity_vft,
 )
 
+R_MOL_H2O_M: float = 1.38e-10  # kinetic radius of H2O molecule [m] (0.138 nm)
+
 ReactionControlMode = Literal["kinetics", "galvanostatic"]
 KineticsMode = Literal["linear", "butler_volmer"]
 NucleationMode = Literal[
@@ -113,7 +115,7 @@ class DynamicPNMConfig:
     target_current_a_per_m2: float = 1000.0
     orr_rate_const_m_per_s: float = 4.0e-6  # effective surface O2 reaction velocity [m/s]
     max_galvanostatic_k_m_per_s: float = (
-        10.0  # physical ceiling on galvanostatic surface rate [m/s]
+        10.0  # numerical upper ceiling on galvanostatic surface rate [m/s]
     )
     stop_on_o2_limit: bool = True
     # Shared Butler-Volmer cathode kinetics parameters (used when kinetics_mode="butler_volmer")
@@ -123,7 +125,9 @@ class DynamicPNMConfig:
     )
     orr_ea_j_per_mol: float = 67000.0  # ORR activation energy [J/mol] (Jiao & Li 2009 / Huo 2019)
     orr_alpha_c: float = 1.0  # cathodic transfer coefficient [-]
-    orr_tafel_multiplier: float = 2.0  # Tafel slope divisor matching macro symmetric_bv [-]
+    orr_tafel_multiplier: float = (
+        2.0  # Tafel slope divisor (~100 mV/dec at 253 K; macro schema default is 1.0) [-]
+    )
     orr_c_ref_mol_per_m3: float = 40.88  # reference O2 concentration [mol/m^3]
     orr_t_ref_k: float = 353.15  # reference temperature [K]
     voltage_cutoff_v: float = 0.20  # physical low-voltage shutdown threshold [V]
@@ -138,7 +142,9 @@ class DynamicPNMConfig:
     )
     local_ea_d_ion_j_per_mol: float = 20000.0  # assumption: ionomer O2 diffusion Ea [J/mol]
     local_k_dis_m_per_s: float = 0.02  # assumption: gas-ionomer dissolution velocity [m/s]
-    local_d_o2_ice_m2_per_s: float = 1.0e-12  # assumption: solid-ice film O2 diffusivity [m^2/s]
+    local_o2_ice_permeability_m2_per_s: float = (
+        1.0e-14  # assumption: gas-referenced solid-ice O2 permeability D_ice/H_ice [m^2/s]
+    )
     product_water_weights: tuple[float, float, float] = (1.0, 0.0, 0.0)
     # Phase change & freezing physics
     psat_mode: PsatMode = "murphy_koop"
@@ -216,9 +222,11 @@ class DynamicPNMConfig:
         if (
             self.local_d_o2_ion_ref_m2_per_s <= 0.0
             or self.local_k_dis_m_per_s <= 0.0
-            or self.local_d_o2_ice_m2_per_s <= 0.0
+            or self.local_o2_ice_permeability_m2_per_s <= 0.0
         ):
-            raise ParameterError("Local O2 resistance diffusivities and k_dis must be positive.")
+            raise ParameterError(
+                "Local O2 resistance diffusivity, k_dis, and ice permeability must be positive."
+            )
         resolve_product_water_weights(self.product_water_weights)
 
 
@@ -357,7 +365,7 @@ def _compute_local_o2_resistance_pore(
             ea_d_ion_j_per_mol=cfg.local_ea_d_ion_j_per_mol,
             t_ref_ion_k=cfg.orr_t_ref_k,
             k_dis_m_per_s=cfg.local_k_dis_m_per_s,
-            d_o2_ice_m2_per_s=cfg.local_d_o2_ice_m2_per_s,
+            o2_ice_permeability_m2_per_s=cfg.local_o2_ice_permeability_m2_per_s,
         ),
         dtype=float,
     )
@@ -610,10 +618,13 @@ def _step_implicit_vapor_diffusion(
     d_v_mol = float(d_vapor_power_law(temperature_k, pressure_pa))
     area_mult = network.throat_props.get("area_multiplier")
     g_v = np.zeros(network.n_throats, dtype=float)
-    mask = throat_open & (r_throat_eff > 0.0)
+    mask = throat_open & (r_throat_eff > R_MOL_H2O_M)
     if np.any(mask):
         r_m = r_throat_eff[mask]
-        d_eff = np.asarray(bosanquet_diffusivity(d_v_mol, r_m, temperature_k, M_H2O), dtype=float)
+        hindrance = (1.0 - R_MOL_H2O_M / r_m) ** 4
+        d_eff = hindrance * np.asarray(
+            bosanquet_diffusivity(d_v_mol, r_m, temperature_k, M_H2O), dtype=float
+        )
         scale = 1.0 if area_mult is None else area_mult[mask]
         g_v[mask] = scale * math.pi * (r_m**2) * d_eff / network.throat_length[mask]
 
@@ -1044,6 +1055,7 @@ def run_dynamic_pnm(
     termination: TerminationInfo | None = None
     last_d_eff_z = 0.0
     last_rel_d_z = 0.0
+    last_c_o2 = np.zeros(n_p, dtype=float)
 
     def _state_saturations(
         nl_arr: np.ndarray, ni_arr: np.ndarray, t_k: float
@@ -1178,6 +1190,7 @@ def run_dynamic_pnm(
                 f"sum(r_o2)={r_o2_total:.4e}, rel={applied_o2_res:.3e}."
             )
         max_o2_flux_res = max(max_o2_flux_res, o2_res, applied_o2_res)
+        last_c_o2 = c_o2
 
         i_app = r_o2_total * (4.0 * FARADAY) / slab_area_m2
 
@@ -1450,11 +1463,7 @@ def run_dynamic_pnm(
         p_sat_end, _ = _eval_psat(cfg.psat_mode, temp_end)
         p_v_end = min(cfg.rh_gdl * p_sat_end, 0.95 * cfg.pressure_pa)
         c_o2_gdl_end = cfg.y_o2_gdl * (cfg.pressure_pa - p_v_end) / (R_GAS * temp_end)
-        eff_pt_end = pt_area * tr_end.percolation.pore_pt_activity
-        k_rxn_end = cfg.orr_rate_const_m_per_s * eff_pt_end
-        c_o2_end, _, _, _ = _solve_o2_reaction_diffusion(
-            network, tr_end.throat_conductance, tr_end.percolation, c_o2_gdl_end, k_rxn_end
-        )
+        c_o2_end = last_c_o2.copy()
         lam_e = np.where(n_ion_sites > 0.0, n_n / np.maximum(n_ion_sites, 1e-30), 0.0)
         v_gas_e = vol * np.maximum(1.0 - s_l_e - s_i_e, 1e-4)
         snapshots[t_curr] = DynamicSnapshot(

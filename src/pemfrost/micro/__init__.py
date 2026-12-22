@@ -34,6 +34,7 @@ from pemfrost.micro.freezing import (
     ice_growth_wall_film,
 )
 from pemfrost.micro.generator import (
+    BimodalTopology,
     MicroLayerSpec,
     PoreDistKind,
     PoreSizeDistribution,
@@ -69,6 +70,7 @@ __all__ = [
     "PORE_INACCESSIBLE",
     "PORE_PLUGGED",
     "R_MOL_O2_M",
+    "BimodalTopology",
     "CapillaryEntryCallable",
     "ConductanceCallable",
     "Direction",

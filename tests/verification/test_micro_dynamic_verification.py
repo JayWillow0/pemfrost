@@ -22,7 +22,7 @@ def test_supercooled_liquid_rise_and_fall() -> None:
             dt_s=0.25,
             temperature_k=258.15,
             lambda_init=6.0,
-            orr_rate_const_m_per_s=1.5e-4,
+            orr_rate_const_m_per_s=3.0e-5,
             k_li_freeze_per_s=1.0,
         ),
     )

@@ -216,3 +216,56 @@ def test_mesh_invariant_pt_area_and_ionomer_volume_scaling_and_bypasses() -> Non
                 target_porosity=0.40,
                 ionomer_volume_fraction=bad_frac,
             )
+
+
+def test_agglomerate_backbone_bimodal_topology_diffusivity_and_bypasses() -> None:
+    """Default agglomerate_backbone topology preserves bimodal PSD and yields realistic CL D_eff/D_mol."""
+    from pemfrost.core.exceptions import ParameterError
+    from pemfrost.micro import MicroLayerSpec, build_cl_mpl_composite
+
+    # Trigger / old-vs-new: default agglomerate_backbone vs legacy random_knn
+    net_bb = build_cl_standard(n_pores=600, seed=42)
+    net_knn = build_cl_standard(n_pores=600, bimodal_topology="random_knn", seed=42)
+    assert audit_network(net_bb).ok
+    assert audit_network(net_knn).ok
+
+    # Bimodal pore-size distribution preserved identically (both primary <12 nm and secondary >25 nm)
+    assert np.sum(net_bb.pore_radius < 12.0e-9) > 100
+    assert np.sum(net_bb.pore_radius > 25.0e-9) > 100
+    np.testing.assert_allclose(net_bb.pore_radius, net_knn.pore_radius, rtol=1e-12)
+
+    tr_bb = compute_effective_o2_diffusivity(net_bb, temperature_k=253.15, pressure_pa=101325.0)
+    tr_knn = compute_effective_o2_diffusivity(net_knn, temperature_k=253.15, pressure_pa=101325.0)
+    assert 0.01 <= tr_bb.relative_diffusivity <= 0.06
+    assert tr_bb.relative_diffusivity > 5.0 * tr_knn.relative_diffusivity
+
+    # Mesh invariance across N = 250, 500, 1000
+    d_vals = [
+        compute_effective_o2_diffusivity(
+            build_cl_standard(n_pores=n_p, seed=42), temperature_k=253.15, pressure_pa=101325.0
+        ).relative_diffusivity
+        for n_p in (250, 500, 1000)
+    ]
+    assert max(d_vals) / min(d_vals) < 1.35
+
+    # Bypass 1: periodic_xy=True passes audit and spans domain
+    net_per = build_cl_standard(n_pores=300, periodic_xy=True, seed=43)
+    assert audit_network(net_per).ok
+    tr_per = compute_effective_o2_diffusivity(net_per, temperature_k=253.15, pressure_pa=101325.0)
+    assert tr_per.percolation.spans_domain and tr_per.relative_diffusivity >= 0.01
+
+    # Bypass 2: multi-layer CL+MPL composite preserves interfacial connectivity & T2 hierarchy
+    net_comp = build_cl_mpl_composite(n_pores_cl=250, n_pores_mpl=350, seed=44)
+    assert audit_network(net_comp).ok
+    tr_comp = compute_effective_o2_diffusivity(net_comp, temperature_k=263.15, pressure_pa=151987.5)
+    assert tr_comp.percolation.spans_domain and tr_comp.relative_diffusivity > 0.008
+
+    # Bypass 3: unknown bimodal_topology rejected immediately
+    with pytest.raises(ParameterError, match="bimodal_topology"):
+        MicroLayerSpec(
+            name="CL",
+            thickness_m=10.0e-6,
+            n_pores=100,
+            target_porosity=0.35,
+            bimodal_topology="invalid_topology",  # type: ignore[arg-type]
+        )
