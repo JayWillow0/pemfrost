@@ -30,24 +30,39 @@ def _import_casadi() -> Any:
     return ca
 
 
+_FIELD_ABSTOL_SCALES: dict[str, float] = {
+    "q_n": 1.0e4,
+    "q_f": 1.0e4,
+    "q_l": 1.0e3,
+    "q_i": 1.0e3,
+    "q_v": 1.0,
+    "q_h2": 10.0,
+    "q_o2": 10.0,
+    "q_n2": 10.0,
+    "T": 100.0,
+}
+
+
 @dataclass(frozen=True)
 class SolverOptions:
     """Numerical configuration for the CasADi + SUNDIALS IDAS solver."""
 
     reltol: float = 1.0e-10
     abstol: float = 1.0e-12
+    use_scaled_abstol: bool = True
     max_num_steps: int = 5000
     linear_solver: str = "csparse"
     homotopy_steps: tuple[float, ...] = (0.1, 0.25, 0.5, 1.0)
     event_refine_iters: int = 12
     dt_initial_s: float = 0.5
     dt_max_s: float = 5.0
-    dt_min_s: float = 1.0e-4
+    dt_min_s: float = 1.0e-5
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "reltol": self.reltol,
             "abstol": self.abstol,
+            "use_scaled_abstol": self.use_scaled_abstol,
             "max_num_steps": self.max_num_steps,
             "linear_solver": self.linear_solver,
             "homotopy_steps": list(self.homotopy_steps),
@@ -98,14 +113,24 @@ class MacroSolver:
             },
         )
 
+        # Per-variable physical-magnitude diagonal scaling vector for IDAS abstol
+        x_scale = np.ones(reg.nx, dtype=float)
+        if opts.use_scaled_abstol:
+            for name, fs in reg.diff_fields.items():
+                x_scale[fs.slc] = _FIELD_ABSTOL_SCALES.get(name, 1.0)
+        self._x_scale: np.ndarray = x_scale
+        x_scale_dm = ca.DM(x_scale)
+
         # 2. Compile full DAE + conservation quadratures over normalized tau in [0, 1]
-        sys_dae = self.model.evaluate_system(t_phys, x_sym, z_sym, load_scale=1.0)
+        x_scaled_sym = ca.SX.sym("x_s", reg.nx)
+        x_phys_expr = x_scaled_sym * x_scale_dm
+        sys_dae = self.model.evaluate_system(t_phys, x_phys_expr, z_sym, load_scale=1.0)
         dae_dict = {
-            "x": x_sym,
+            "x": x_scaled_sym,
             "z": z_sym,
             "p": p_time,
             "t": t_tau,
-            "ode": p_time[1] * sys_dae.ode,
+            "ode": (p_time[1] * sys_dae.ode) / x_scale_dm,
             "alg": sys_dae.alg,
             "quad": p_time[1] * sys_dae.quad,
         }
@@ -181,6 +206,7 @@ class MacroSolver:
             "max_ccl_ice": float(np.max(si_arr[ccl])),
             "max_ccl_liquid": float(np.max(sl_arr[ccl])),
             "max_ccl_total_sat": float(np.max(si_arr[ccl] + sl_arr[ccl])),
+            "max_total_sat": float(np.max(si_arr[gas_mask] + sl_arr[gas_mask])),
             "min_cl_temp_k": float(np.min(t_arr[cl_both])),
             "mean_temp_k": float(np.sum(s.dx_m * t_arr) / s.total_thickness_m),
             "min_temp_k": float(np.min(t_arr)),
@@ -192,8 +218,8 @@ class MacroSolver:
     def _step_idas(
         self, t_start: float, dt: float, x: np.ndarray, z: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        res = self._integrator(x0=x, z0=z, p=[t_start, dt])
-        xf = np.asarray(res["xf"], dtype=float).ravel()
+        res = self._integrator(x0=x / self._x_scale, z0=z, p=[t_start, dt])
+        xf = np.asarray(res["xf"], dtype=float).ravel() * self._x_scale
         zf = np.asarray(res["zf"], dtype=float).ravel()
         qf = np.asarray(res["qf"], dtype=float).ravel()
         if not (np.all(np.isfinite(xf)) and np.all(np.isfinite(zf)) and np.all(np.isfinite(qf))):
@@ -259,31 +285,36 @@ class MacroSolver:
         z_hist: list[np.ndarray] = [z_curr.copy()]
         diag_hist: list[dict[str, Any]] = [diag0]
 
-        # Build step targets
+        # Build sorted, deduplicated step targets
         if t_eval_s is not None:
             grid = np.asarray(t_eval_s, dtype=float)
-            targets = [float(v) for v in grid if 0.0 < v <= t_end_s]
-            if not targets or targets[-1] < t_end_s:
+            raw_targets = sorted({float(v) for v in grid if 0.0 < v <= t_end_s})
+            targets = raw_targets
+            if not targets or targets[-1] < t_end_s - 1e-12:
                 targets.append(float(t_end_s))
         else:
             targets = []
 
         dt = min(self.options.dt_initial_s, t_end_s)
         target_idx = 0
+        last_diag = diag0
         termination: TerminationInfo | None = None
 
         while t_curr < t_end_s - 1e-12:
             if targets:
                 next_t = targets[target_idx]
-                step_dt = next_t - t_curr
+                rem = next_t - t_curr
+                step_dt = min(dt, rem)
             else:
-                step_dt = min(dt, t_end_s - t_curr)
+                next_t = t_end_s
+                rem = t_end_s - t_curr
+                step_dt = min(dt, rem)
 
             try:
                 x_next, z_next, q_step = self._step_idas(t_curr, step_dt, x_curr, z_curr)
             except Exception as exc:
-                # Adaptive backoff on stiff transient before declaring numerical failure
-                if step_dt > self.options.dt_min_s * 2.0 and not targets:
+                # Adaptive substep backoff on stiff transients in both free-step and t_eval_s modes
+                if step_dt > self.options.dt_min_s * 2.0:
                     dt = max(step_dt * 0.5, self.options.dt_min_s)
                     continue
                 termination = TerminationInfo(
@@ -297,12 +328,12 @@ class MacroSolver:
 
             diag_next = self._eval_diagnostics(t_curr + step_dt, x_next, z_next)
 
-            # Check terminal events for zero-crossing (positive -> <= 0)
+            # Check terminal events for zero-crossing (positive -> <= 0) against previous substep
             triggered: list[EventSpec] = []
             for ev in self.model.events:
                 if not ev.terminal:
                     continue
-                g_prev = ev.indicator(diag_hist[-1])
+                g_prev = ev.indicator(last_diag)
                 g_next = ev.indicator(diag_next)
                 if g_next <= 0.0 and (g_prev > 0.0 or t_curr == 0.0):
                     triggered.append(ev)
@@ -336,21 +367,29 @@ class MacroSolver:
                 )
                 break
 
-            # Accept step
+            # Accept substep
             t_curr += step_dt
             x_curr = x_next
             z_curr = z_next
             quad_cum = quad_cum + q_step
-            times.append(t_curr)
-            x_hist.append(x_curr.copy())
-            z_hist.append(z_curr.copy())
-            diag_hist.append(diag_next)
+            last_diag = diag_next
 
             if targets:
-                target_idx += 1
-                if target_idx >= len(targets):
-                    break
+                if t_curr >= next_t - 1e-11:
+                    times.append(t_curr)
+                    x_hist.append(x_curr.copy())
+                    z_hist.append(z_curr.copy())
+                    diag_hist.append(diag_next)
+                    target_idx += 1
+                    if target_idx >= len(targets):
+                        break
+                if step_dt >= 0.99 * dt:
+                    dt = min(dt * 1.4, self.options.dt_max_s)
             else:
+                times.append(t_curr)
+                x_hist.append(x_curr.copy())
+                z_hist.append(z_curr.copy())
+                diag_hist.append(diag_next)
                 dt = min(step_dt * 1.4, self.options.dt_max_s)
 
         if termination is None:
@@ -461,14 +500,17 @@ def _build_budget_report(
     dn2 = inv_end["n2_mol_per_m2"] - inv0["n2_mol_per_m2"]
     n2_res = _rel_residual(dn2, q_n2_bdry, max(abs(inv0["n2_mol_per_m2"]), 1e-6))
 
+    dE = inv_end["enthalpy_j_per_m2"] - inv0["enthalpy_j_per_m2"]
+    e_expected_raw = q_e_bdry + q_e_rxn - q_e_elec
     if thermal_coupled:
-        dE = inv_end["enthalpy_j_per_m2"] - inv0["enthalpy_j_per_m2"]
-        e_expected = q_e_bdry + q_e_rxn - q_e_elec
+        e_expected = e_expected_raw
         e_scale = max(abs(inv0["enthalpy_j_per_m2"]), abs(q_e_rxn), 1.0)
         e_res = _rel_residual(dE, e_expected, e_scale)
+        thermostat_heat = 0.0
     else:
-        dE = 0.0
-        e_expected = 0.0
+        # In isothermal mode the thermostat extracts (e_expected_raw - dE) to hold T constant
+        thermostat_heat = e_expected_raw - dE
+        e_expected = dE
         e_res = 0.0
 
     chg_res = abs(q_chg_an - q_chg_ca) / max(abs(q_chg_an), abs(q_chg_ca), 1e-6)
@@ -488,6 +530,7 @@ def _build_budget_report(
             "energy_bdry_j_per_m2": q_e_bdry,
             "energy_rxn_j_per_m2": q_e_rxn,
             "energy_elec_j_per_m2": q_e_elec,
+            "thermostat_heat_j_per_m2": thermostat_heat,
             "charge_anode_c_per_m2": q_chg_an,
             "charge_cathode_c_per_m2": q_chg_ca,
         },

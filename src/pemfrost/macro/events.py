@@ -28,6 +28,7 @@ def default_events(
     *,
     voltage_cutoff_v: float = 0.30,
     pore_blockage_sat: float = 0.98,
+    pore_overflow_sat: float = 1.0,
     stop_on_startup: bool = False,
     t_min_k: float = 210.0,
     t_max_k: float = 380.0,
@@ -56,6 +57,15 @@ def default_events(
             description="Minimum catalyst-layer temperature rose above 273.15 K.",
             indicator=lambda d: float(273.15 - d["min_cl_temp_k"]),
             terminal=stop_on_startup,
+        ),
+        EventSpec(
+            name="domain_guard_pore_overflow",
+            classification="domain_guard",
+            description=(
+                f"Total pore saturation (s_i + s_l) exceeded physical void limit {pore_overflow_sat:.3f}."
+            ),
+            indicator=lambda d: float(pore_overflow_sat - d["max_total_sat"]),
+            terminal=True,
         ),
         EventSpec(
             name="domain_guard_temp_low",

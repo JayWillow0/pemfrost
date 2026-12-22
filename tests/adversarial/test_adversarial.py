@@ -386,3 +386,123 @@ def test_smooth_relu_c2_smoothness_and_darcy_liquid_gas_pressure_coupling() -> N
     dql_fick = float(ode_fick[ql_fs.start + loc_ccl0])
     assert abs(dql_darcy - dql_fick) > 1.0
     assert dql_darcy < dql_fick  # elevated P_gas pushes liquid out of ccl_first
+
+
+def test_fixed_t_eval_substepping_darcy_and_precipitation_onset() -> None:
+    """Adaptive substepping under t_eval_s resolves Darcy initial stiffness and precipitation onset."""
+    import numpy as np
+
+    from pemfrost.diagnostics import audit_conservation
+
+    # Trigger 1: darcy_pressure on coarse fixed t_eval_s (1..10 s) previously failed at t=0
+    t_grid = np.arange(1.0, 11.0, 1.0)
+    res_darcy = solve_macro(
+        "huo2019",
+        t_end_s=10.0,
+        t_eval_s=t_grid,
+        overrides={"macro.gas_transport": "darcy_pressure"},
+    )
+    assert res_darcy.termination.status == "completed"
+    assert res_darcy.termination.classification == "physical"
+    np.testing.assert_allclose(res_darcy.times_s, np.concatenate(([0.0], t_grid)), atol=1e-9)
+    audit_conservation(
+        res_darcy, water_tol=1e-7, energy_tol=1e-7, charge_tol=1e-7, species_tol=1e-6
+    )
+
+    # Trigger 2: alpha=0.55, a_j0_ref=1.54e7, lam0=3.4 on 5 s fixed grid crossing 8.985 s liquid onset
+    t_coarse = np.arange(5.0, 25.0, 5.0)
+    res_onset = solve_macro(
+        "huo2019",
+        t_end_s=20.0,
+        t_eval_s=t_coarse,
+        overrides={
+            "electrochem.cathode.alpha": 0.55,
+            "electrochem.cathode.a_j0_ref": 1.54e7,
+            "macro.lambda_init": 3.4,
+        },
+    )
+    assert res_onset.termination.status == "completed"
+    assert res_onset.termination.classification == "physical"
+    np.testing.assert_allclose(res_onset.times_s, np.concatenate(([0.0], t_coarse)), atol=1e-9)
+    audit_conservation(
+        res_onset, water_tol=1e-7, energy_tol=1e-7, charge_tol=1e-7, species_tol=1e-6
+    )
+
+    # Non-trigger / bypass: unsorted duplicate t_eval_s entries are normalized without crashing
+    res_dup = solve_macro(
+        "standard",
+        t_end_s=5.0,
+        t_eval_s=np.array([3.0, 1.0, 3.0, 5.0]),
+    )
+    assert res_dup.termination.status == "completed"
+    np.testing.assert_allclose(res_dup.times_s, np.array([0.0, 1.0, 3.0, 5.0]), atol=1e-9)
+
+
+def test_pore_overflow_domain_guard_and_energy_budget_heat_flags_and_thermal_c2() -> None:
+    """Verify domain_guard_pore_overflow, heat_source_flags budget sync, isothermal thermostat, and C2 k_th."""
+    import casadi as ca
+    import numpy as np
+
+    from pemfrost.diagnostics import audit_conservation
+    from pemfrost.macro import MacroSolver, default_events
+    from pemfrost.physics.thermal import thermal_conductivity_volume_mixture
+
+    # 1. Bypass: disabling pore_blockage + floored closures triggers domain_guard_pore_overflow (not s>1)
+    events_no_block = [ev for ev in default_events() if ev.name != "pore_blockage"]
+    assert any(ev.name == "domain_guard_pore_overflow" for ev in events_no_block)
+
+    def floored_ecsa(si: object, sl: object = 0.0, p: object = None) -> object:
+        return ops.maximum(1.0 - si - sl, 0.2)
+
+    def floored_diff(
+        eps: object, sl: object, si: object, r_p: object = None, p: object = None
+    ) -> object:
+        return ops.power(eps, 1.5) * ops.maximum(1.0 - sl - si, 0.2)
+
+    m_ov = MacroModel(
+        "standard",
+        overrides={
+            "macro.t_init": 253.15,
+            "macro.t_ambient": 253.15,
+            "macro.lambda_init": 8.0,
+            "macro.bc.cathode.vapor": "dead_end",
+            "electrochem.ecsa_availability": floored_ecsa,
+            "gas.effective_diffusivity_factor": floored_diff,
+        },
+        events=events_no_block,
+    )
+    res_ov = MacroSolver(m_ov).solve(t_end_s=80.0)
+    assert res_ov.termination.status == "event:domain_guard_pore_overflow"
+    assert res_ov.termination.classification == "domain_guard"
+    assert float(np.max(res_ov.fields["s_i_all"][-1] + res_ov.fields["s_l_all"][-1])) <= 1.01
+
+    # 2. Heat-source flag toggles keep energy conservation residual < 1e-8 for every disabled term
+    for flag_off in ("activation", "ohmic", "reversible", "latent"):
+        flags = {"activation": True, "ohmic": True, "reversible": True, "latent": True}
+        flags[flag_off] = False
+        res_f = solve_macro(
+            "standard",
+            t_end_s=15.0,
+            overrides={"thermal.heat_source_flags": flags, "macro.lambda_init": 6.5},
+        )
+        assert res_f.termination.classification == "physical"
+        audit_conservation(
+            res_f, water_tol=1e-7, energy_tol=1e-7, charge_tol=1e-7, species_tol=1e-6
+        )
+
+    # 3. Isothermal mode reports explicit non-zero thermostat heat extraction
+    res_iso = solve_macro("standard", t_end_s=15.0, overrides={"macro.thermal_mode": "isothermal"})
+    assert res_iso.budget.energy_rel_residual == 0.0
+    assert res_iso.budget.details["thermostat_heat_j_per_m2"] > 1000.0
+
+    # 4. thermal_conductivity_volume_mixture is C2 smooth across s=0 and s=1 (no clip kink)
+    s_sym = ca.SX.sym("s")
+    k_expr = thermal_conductivity_volume_mixture(1.0, 0.3, 0.0, s_sym)
+    dk_fn = ca.Function("dk", [s_sym], [ca.jacobian(k_expr, s_sym)])
+    assert float(dk_fn(-1e-6)) == 0.0
+    assert float(dk_fn(0.0)) == 0.0
+    assert float(dk_fn(1.0 + 2e-4)) == 0.0
+    assert float(thermal_conductivity_volume_mixture(1.0, 0.3, 0.0, 0.0)) == pytest.approx(1.0)
+    assert float(thermal_conductivity_volume_mixture(1.0, 0.3, 0.0, 0.5)) == pytest.approx(
+        1.0 + 0.3 * 0.5 * (2.22 - 0.024)
+    )

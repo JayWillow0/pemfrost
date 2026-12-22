@@ -37,10 +37,11 @@ def thermal_conductivity_volume_mixture(
 ) -> Any:
     """Volume-weighted ice/liquid/gas thermal conductivity enhancement over dry porous layer [W/(m*K)].
 
-    Reduces identically to ``k_dry`` when ``s_l = s_i = 0``.
+    Reduces identically to ``k_dry`` when ``s_l = s_i = 0`` and uses C2 zero-exact
+    smooth saturation clamping over ``[0, 1]`` to avoid derivative kinks at ``s = 0``.
     """
-    s_l_c = ops.clip(s_l, 0.0, 1.0)
-    s_i_c = ops.clip(s_i, 0.0, 1.0)
+    s_l_c = ops.smooth_relu(s_l, 1e-4) - ops.smooth_relu(s_l - 1.0, 1e-4)
+    s_i_c = ops.smooth_relu(s_i, 1e-4) - ops.smooth_relu(s_i - 1.0, 1e-4)
     return k_dry + porosity * (s_i_c * (k_ice - k_gas) + s_l_c * (k_liquid - k_gas))
 
 

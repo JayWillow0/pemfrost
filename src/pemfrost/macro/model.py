@@ -1138,6 +1138,13 @@ class MacroModel:
                     + s_rxn_o2[j] * h_gas[j]["o2"]
                 )
                 qdot_energy_rxn = qdot_energy_rxn + dxj * (e_chem_j + sp_h_j)
+            # Keep energy quadrature synchronized when optional heat-source toggles are disabled
+            if not use_ohm:
+                qdot_energy_rxn = qdot_energy_rxn - q_ohm_watts_m2[j]
+            if not use_act:
+                qdot_energy_rxn = qdot_energy_rxn - dxj * q_act[j]
+            if not use_lat:
+                qdot_energy_rxn = qdot_energy_rxn - dxj * q_latent[j]
 
         qdot_h2_bdry = N_h2_face[an_ch_face]
         qdot_o2_bdry = -N_o2_face[ca_ch_face]
