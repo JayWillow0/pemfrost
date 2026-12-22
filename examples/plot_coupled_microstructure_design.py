@@ -4,8 +4,8 @@ Demonstrates unique predictions enabled by online two-way micro-macro Picard cou
 that 1D empirical Bruggeman closures cannot resolve:
 - a: CL pore-network coordination number Z = 4, 6, 8 (3 random seeds each, mean +/- SD)
   at high cold-start load (0.25 A cm^-2, -20 degC, absolute PNM diffusivity).
-- b: CL wettability (contact angle 80 / 100 / 120 deg) and MPL mud-cracks (0% vs 8%)
-  under online two-way coupling.
+- b: Synchronized macro-micro CL porosity (0.30, 0.40, 0.50) and bimodal pore topology
+  (``agglomerate_backbone`` vs. ``random_knn`` at fixed porosity 0.40) at 0.20 A cm^-2.
 - c: Online 3D PNM Picard (absolute) vs. uncoupled 1D Bruggeman across current densities
   (0.10, 0.20, 0.30 A cm^-2), quantifying divergence under mass-transfer-limited loads.
 - d: Cold-start operating regime map (shutdown time / self-startup across T_0 and lambda_0).
@@ -20,14 +20,22 @@ from __future__ import annotations
 
 import argparse
 import csv
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
 from pemfrost.bridge import OnlineCouplingConfig, run_online_coupled_cold_start
-from pemfrost.macro import ConstantCurrent, SolverOptions, solve_macro
+from pemfrost.macro import ConstantCurrent, LayerStack, SolverOptions, solve_macro
 from pemfrost.micro import build_cl_mpl_composite
 from pemfrost.viz import NATURE_DOUBLE_COL_IN, NATURE_PALETTE, apply_nature_style
+
+
+def _make_cl_porosity_stack(eps_cl: float) -> LayerStack:
+    """Return a Huo (2019) LayerStack with cathode CL porosity matched to the 3D PNM."""
+    base = LayerStack.huo2019_mea()
+    layers = [replace(ly, porosity=eps_cl) if ly.name == "c_cl" else ly for ly in base.layers]
+    return LayerStack(layers)
 
 
 def _import_plt():
@@ -68,7 +76,7 @@ def main() -> None:
     apply_nature_style(font_size=7.0, axes_linewidth=0.8)
 
     preset = "tajiri2007_minus20c_calibrated"
-    opts = SolverOptions(dt_max_s=1.0)
+    opts = SolverOptions(dt_max_s=1.0, max_num_steps=20000)
     cfg_abs = OnlineCouplingConfig(
         coupling_mode="picard_tight",
         dt_step_s=1.0,
@@ -124,44 +132,55 @@ def main() -> None:
         )
 
     # ------------------------------------------------------------------
-    # Panel b: CL porosity & bimodal topology impact under online coupling
+    # Panel b: Synchronized macro-micro CL porosity & bimodal topology (0.20 A/cm^2)
     # ------------------------------------------------------------------
-    print("2. Running CL porosity and bimodal topology microstructure study...")
+    print("2. Running synchronized CL porosity and bimodal topology study (0.20 A/cm^2)...")
     micro_cases = [
         (
             r"$\varepsilon_{\mathrm{CL}} = 0.30$ (dense CL)",
-            dict(cl_porosity=0.30, bimodal_topology="agglomerate_backbone"),
+            0.30,
+            "agglomerate_backbone",
             NATURE_PALETTE["vermilion"],
             ":",
         ),
         (
             r"$\varepsilon_{\mathrm{CL}} = 0.40$ (baseline backbone)",
-            dict(cl_porosity=0.40, bimodal_topology="agglomerate_backbone"),
+            0.40,
+            "agglomerate_backbone",
             NATURE_PALETTE["blue_main"],
             "-",
         ),
         (
             r"$\varepsilon_{\mathrm{CL}} = 0.50$ (open CL)",
-            dict(cl_porosity=0.50, bimodal_topology="agglomerate_backbone"),
+            0.50,
+            "agglomerate_backbone",
             NATURE_PALETTE["teal_open"],
             "--",
         ),
         (
             r"$\varepsilon_{\mathrm{CL}} = 0.40$ (random k-NN)",
-            dict(cl_porosity=0.40, bimodal_topology="random_knn"),
+            0.40,
+            "random_knn",
             NATURE_PALETTE["amber"],
             "-.",
         ),
     ]
     micro_runs = []
-    for lbl, kw, col, ls in micro_cases:
-        net = build_cl_mpl_composite(n_pores_cl=350, n_pores_mpl=500, seed=42, **kw)
+    for lbl, eps_cl, topo, col, ls in micro_cases:
+        net = build_cl_mpl_composite(
+            n_pores_cl=350,
+            n_pores_mpl=500,
+            cl_porosity=eps_cl,
+            bimodal_topology=topo,
+            seed=42,
+        )
         r = run_online_coupled_cold_start(
             preset,
             net,
-            t_end_s=50.0,
+            t_end_s=70.0,
             overrides={"macro.lambda_init": 2.9},
-            protocol=ConstantCurrent(2500.0),
+            stack=_make_cl_porosity_stack(eps_cl),
+            protocol=ConstantCurrent(2000.0),
             coupling_config=cfg_abs,
             solver_options=opts,
         )
@@ -169,7 +188,7 @@ def main() -> None:
         micro_runs.append((lbl, col, ls, m, r))
         csv_rows.append(
             {
-                "panel": "b_wettability_cracks",
+                "panel": "b_porosity_topology",
                 "case": lbl,
                 "metric_1": round(float(m.termination.time_s), 2),
                 "metric_2": round(float(m.scalars["voltage_v"][-1]), 4),
@@ -307,7 +326,7 @@ def main() -> None:
     ax_a.grid(True, linestyle=":", linewidth=0.45, color="#E2E4E8")
     ax_a.legend(loc="lower left", fontsize=5.4, frameon=False, handlelength=1.8, labelspacing=0.28)
 
-    # Panel b: Wettability & MPL cracks
+    # Panel b: Synchronized macro-micro CL porosity & bimodal topology
     for lbl, col, ls, m, _ in micro_runs:
         ax_b.plot(
             m.times_s,
@@ -317,18 +336,18 @@ def main() -> None:
             lw=1.45,
             label=f"{lbl} ({m.termination.time_s:.1f} s)",
         )
-    ax_b.set_xlim(0.0, 42.0)
-    ax_b.set_ylim(0.26, 0.60)
+    ax_b.set_xlim(0.0, 60.0)
+    ax_b.set_ylim(0.28, 0.58)
     ax_b.set_xlabel("Time (s)")
     ax_b.set_ylabel("Cell voltage (V)")
     ax_b.set_title(
-        r"CL porosity & bimodal topology (0.25 A cm$^{-2}$)",
+        r"Synchronized CL $\varepsilon_{\mathrm{CL}}$ & topology (0.20 A cm$^{-2}$)",
         fontsize=7.2,
         loc="left",
         pad=4.0,
     )
     ax_b.grid(True, linestyle=":", linewidth=0.45, color="#E2E4E8")
-    ax_b.legend(loc="upper right", fontsize=5.2, frameon=False, handlelength=1.7, labelspacing=0.25)
+    ax_b.legend(loc="lower left", fontsize=5.2, frameon=False, handlelength=1.7, labelspacing=0.25)
 
     # Panel c: Online PNM vs. Bruggeman across current densities
     for _i_val, lbl, col, r_b, r_p in load_runs:
