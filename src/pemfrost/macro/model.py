@@ -9,6 +9,7 @@ and diagnostics).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -379,9 +380,30 @@ class MacroModel:
         z: Any,
         *,
         load_scale: Any = 1.0,
+        cell_overrides: Mapping[str, Mapping[int, Any]] | None = None,
     ) -> SystemEvaluation:
-        """Evaluate ``(ode, alg, quad, voltage, current, observables)`` on NumPy or CasADi."""
+        """Evaluate ``(ode, alg, quad, voltage, current, observables)`` on NumPy or CasADi.
+
+        Optional ``cell_overrides`` maps override field names to ``{cell_index: expr}``
+        for runtime online multiscale coupling without modifying default single-scale paths:
+        - ``"d_o2_rel_mol"``: molecular-basis relative O2 diffusivity ``D_O2_eff / D_O2_mol``
+          (bypasses redundant macro Bosanquet Knudsen correction on overridden cells).
+        - ``"d_v_rel_mol"``: molecular-basis relative vapor diffusivity ``D_v_eff / D_v_mol``.
+        - ``"d_n2_rel_mol"``: molecular-basis relative N2 diffusivity ``D_N2_eff / D_N2_mol``.
+        - ``"ecsa_c"``: cathode CL active-site availability factor.
+        """
+        ov = cell_overrides or {}
+        ov_d_o2 = ov.get("d_o2_rel_mol", {})
+        ov_d_v = ov.get("d_v_rel_mol", {})
+        ov_d_n2 = ov.get("d_n2_rel_mol", {})
+        ov_ecsa_c = ov.get("ecsa_c", {})
         use_ca = ops.is_casadi(t_s, x, z, load_scale)
+        if not use_ca and ov:
+            use_ca = any(
+                ops.is_casadi(val)
+                for bucket in (ov_d_o2, ov_d_v, ov_d_n2, ov_ecsa_c)
+                for val in bucket.values()
+            )
         p = self.params
         s = self.stack
         reg = self.registry
@@ -576,9 +598,12 @@ class MacroModel:
                     d_v_mol = p.evaluate("gas.diffusivity.vapor_anode", tj, p_for_diff, p)
                 else:
                     d_v_mol = p.evaluate("gas.diffusivity.vapor", tj, p_for_diff, p)
-                if knudsen_mode == "bosanquet":
-                    d_v_mol = bosanquet_diffusivity(d_v_mol, float(s.r_pore_m[j]), tj, M_H2O)
-                d_v_eff[j] = d_eff_factor[j] * d_v_mol
+                if j in ov_d_v:
+                    d_v_eff[j] = ov_d_v[j] * d_v_mol
+                else:
+                    if knudsen_mode == "bosanquet":
+                        d_v_mol = bosanquet_diffusivity(d_v_mol, float(s.r_pore_m[j]), tj, M_H2O)
+                    d_v_eff[j] = d_eff_factor[j] * d_v_mol
 
                 if s.has_anode_gas[j]:
                     d_h2_mol = p.evaluate("gas.diffusivity.h2", tj, p_for_diff, p)
@@ -588,11 +613,22 @@ class MacroModel:
                 else:
                     d_o2_mol = p.evaluate("gas.diffusivity.o2", tj, p_for_diff, p)
                     d_n2_mol = p.evaluate("gas.diffusivity.n2", tj, p_for_diff, p)
-                    if knudsen_mode == "bosanquet":
-                        d_o2_mol = bosanquet_diffusivity(d_o2_mol, float(s.r_pore_m[j]), tj, M_O2)
-                        d_n2_mol = bosanquet_diffusivity(d_n2_mol, float(s.r_pore_m[j]), tj, M_N2)
-                    d_o2_eff[j] = d_eff_factor[j] * d_o2_mol
-                    d_n2_eff[j] = d_eff_factor[j] * d_n2_mol
+                    if j in ov_d_o2:
+                        d_o2_eff[j] = ov_d_o2[j] * d_o2_mol
+                    else:
+                        if knudsen_mode == "bosanquet":
+                            d_o2_mol = bosanquet_diffusivity(
+                                d_o2_mol, float(s.r_pore_m[j]), tj, M_O2
+                            )
+                        d_o2_eff[j] = d_eff_factor[j] * d_o2_mol
+                    if j in ov_d_n2:
+                        d_n2_eff[j] = ov_d_n2[j] * d_n2_mol
+                    else:
+                        if knudsen_mode == "bosanquet":
+                            d_n2_mol = bosanquet_diffusivity(
+                                d_n2_mol, float(s.r_pore_m[j]), tj, M_N2
+                            )
+                        d_n2_eff[j] = d_eff_factor[j] * d_n2_mol
 
                 k_rg[j] = p.evaluate("gas.rel_permeability", s_l[j], s_i[j], p)
                 mu_g[j] = p.evaluate("gas.viscosity", tj, None, p)
@@ -669,7 +705,7 @@ class MacroModel:
                     "electrochem.reversible_potential", T_cell[j], p_h2_an_mean, p_o2_j, 1.0, p
                 )
                 eta_c = phi_s[j] - phi_m[j] - e_rev_j
-                ecsa_c = self._eval_ecsa(s_i[j], s_l[j])
+                ecsa_c = ov_ecsa_c[j] if j in ov_ecsa_c else self._eval_ecsa(s_i[j], s_l[j])
                 jc = self._eval_kinetics("cathode", c_o2[j], eta_c, T_cell[j], ecsa_c)
                 j_rxn[j] = jc
                 eta_cell[j] = eta_c
@@ -1177,6 +1213,8 @@ class MacroModel:
             "lam": lam,
             "P_gas": P_gas,
             "p_v": p_v,
+            "c_o2": c_o2,
+            "eta_cell": eta_cell,
             "j_rxn": j_rxn,
             "V_cell": V_cell,
             "I_load": I_load,

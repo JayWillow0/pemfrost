@@ -73,12 +73,37 @@ class SolverOptions:
         }
 
 
+@dataclass(frozen=True)
+class ExternalCellFieldSpec:
+    """Specification of runtime cell-level override parameters compiled into the CasADi DAE.
+
+    Each entry in ``fields`` pairs an override key accepted by
+    :meth:`MacroModel.evaluate_system` (e.g. ``"d_o2_rel_mol"``, ``"ecsa_c"``)
+    with an ordered tuple of global 1D cell indices. Values are packed flat in
+    the exact order declared by ``fields``.
+    """
+
+    fields: tuple[tuple[str, tuple[int, ...]], ...]
+
+    @property
+    def n_params(self) -> int:
+        return sum(len(idxs) for _, idxs in self.fields)
+
+
 class MacroSolver:
     """Compiles and integrates a :class:`MacroModel` using CasADi AD + SUNDIALS IDAS."""
 
-    def __init__(self, model: MacroModel, options: SolverOptions | None = None) -> None:
+    def __init__(
+        self,
+        model: MacroModel,
+        options: SolverOptions | None = None,
+        *,
+        ext_param_spec: ExternalCellFieldSpec | None = None,
+    ) -> None:
         self.model = model
         self.options = options if options is not None else SolverOptions()
+        self.ext_param_spec: ExternalCellFieldSpec | None = ext_param_spec
+        self._n_ext: int = ext_param_spec.n_params if ext_param_spec is not None else 0
         self._ca = _import_casadi()
         self._compile()
 
@@ -95,10 +120,34 @@ class MacroSolver:
         x_sym = ca.SX.sym("x", reg.nx)
         z_sym = ca.SX.sym("z", reg.nz)
         load_scale_sym = ca.SX.sym("load_scale")
+        t_init_sym = ca.SX.sym("t_init")
 
-        # 1. Compile algebraic rootfinder for homotopy consistent initialization
-        sys_init = self.model.evaluate_system(0.0, x_sym, z_sym, load_scale=load_scale_sym)
-        alg_fn = ca.Function("alg_init", [z_sym, x_sym, load_scale_sym], [sys_init.alg])
+        p_ext_sym: Any = None
+        cell_overrides: dict[str, dict[int, Any]] | None = None
+        if self._n_ext > 0 and self.ext_param_spec is not None:
+            p_ext_sym = ca.SX.sym("p_ext", self._n_ext)
+            cell_overrides = {}
+            cursor = 0
+            for field_name, idxs in self.ext_param_spec.fields:
+                bucket = cell_overrides.setdefault(field_name, {})
+                for cid in idxs:
+                    bucket[int(cid)] = p_ext_sym[cursor]
+                    cursor += 1
+
+        # 1. Compile algebraic rootfinder for homotopy consistent initialization & re-sync
+        sys_init = self.model.evaluate_system(
+            t_init_sym,
+            x_sym,
+            z_sym,
+            load_scale=load_scale_sym,
+            cell_overrides=cell_overrides,
+        )
+        rf_inputs = (
+            [z_sym, x_sym, load_scale_sym, t_init_sym, p_ext_sym]
+            if p_ext_sym is not None
+            else [z_sym, x_sym, load_scale_sym, t_init_sym]
+        )
+        alg_fn = ca.Function("alg_init", rf_inputs, [sys_init.alg])
         self._rootfinder = ca.rootfinder(
             "init_rf",
             "newton",
@@ -124,11 +173,18 @@ class MacroSolver:
         # 2. Compile full DAE + conservation quadratures over normalized tau in [0, 1]
         x_scaled_sym = ca.SX.sym("x_s", reg.nx)
         x_phys_expr = x_scaled_sym * x_scale_dm
-        sys_dae = self.model.evaluate_system(t_phys, x_phys_expr, z_sym, load_scale=1.0)
+        sys_dae = self.model.evaluate_system(
+            t_phys,
+            x_phys_expr,
+            z_sym,
+            load_scale=1.0,
+            cell_overrides=cell_overrides,
+        )
+        p_dae = ca.vertcat(p_time, p_ext_sym) if p_ext_sym is not None else p_time
         dae_dict = {
             "x": x_scaled_sym,
             "z": z_sym,
-            "p": p_time,
+            "p": p_dae,
             "t": t_tau,
             "ode": (p_time[1] * sys_dae.ode) / x_scale_dm,
             "alg": sys_dae.alg,
@@ -144,13 +200,18 @@ class MacroSolver:
         }
         self._integrator = ca.integrator("idas_step", "idas", dae_dict, 0.0, 1.0, idas_opts)
 
-        # 3. Fast compiled observable evaluator (V_cell, I_load, T, s_l, s_i, lam, P_gas)
+        # 3. Fast compiled observable evaluator (V_cell, I_load, T, s_l, s_i, lam, P_gas, c_o2, eta_cell)
         t_obs = ca.SX.sym("t_obs")
-        sys_obs = self.model.evaluate_system(t_obs, x_sym, z_sym, load_scale=1.0)
+        sys_obs = self.model.evaluate_system(
+            t_obs, x_sym, z_sym, load_scale=1.0, cell_overrides=cell_overrides
+        )
         obs = sys_obs.observables
+        obs_inputs = (
+            [t_obs, x_sym, z_sym, p_ext_sym] if p_ext_sym is not None else [t_obs, x_sym, z_sym]
+        )
         self._obs_fn = ca.Function(
             "obs_eval",
-            [t_obs, x_sym, z_sym],
+            obs_inputs,
             [
                 sys_obs.voltage_v,
                 sys_obs.current_a_per_m2,
@@ -159,16 +220,42 @@ class MacroSolver:
                 ca.vertcat(*obs["s_i"]),
                 ca.vertcat(*obs["lam"]),
                 ca.vertcat(*obs["P_gas"]),
+                ca.vertcat(*obs["c_o2"]),
+                ca.vertcat(*obs["eta_cell"]),
             ],
         )
 
-    def initialize_algebraic(self, x0: np.ndarray) -> np.ndarray:
-        """Solve ``F_alg(0, x0, z0) = 0`` via load homotopy continuation."""
+    def _validate_ext_params(self, ext_params: np.ndarray | None) -> np.ndarray | None:
+        if self._n_ext == 0:
+            if ext_params is not None and len(ext_params) > 0:
+                raise ValueError("ext_params passed to MacroSolver without ext_param_spec.")
+            return None
+        if ext_params is None:
+            raise ValueError(
+                f"ext_params of length {self._n_ext} is required when ext_param_spec is set."
+            )
+        arr = np.asarray(ext_params, dtype=float).ravel()
+        if arr.size != self._n_ext:
+            raise ValueError(f"Expected ext_params of length {self._n_ext}, got {arr.size}.")
+        return arr
+
+    def initialize_algebraic(
+        self,
+        x0: np.ndarray,
+        *,
+        ext_params: np.ndarray | None = None,
+        t_s: float = 0.0,
+    ) -> np.ndarray:
+        """Solve ``F_alg(t_s, x0, z0) = 0`` via load homotopy continuation."""
+        p_ext = self._validate_ext_params(ext_params)
         z_curr = self.model.initial_algebraic_guess(x0)
         steps = self.options.homotopy_steps if self.model.protocol.mode != "voltage" else (1.0,)
         try:
             for frac in steps:
-                z_sol = self._rootfinder(z_curr, x0, float(frac))
+                if p_ext is not None:
+                    z_sol = self._rootfinder(z_curr, x0, float(frac), float(t_s), p_ext)
+                else:
+                    z_sol = self._rootfinder(z_curr, x0, float(frac), float(t_s))
                 z_curr = np.asarray(z_sol, dtype=float).ravel()
         except Exception as exc:
             raise SolverConvergenceError(
@@ -180,9 +267,40 @@ class MacroSolver:
             )
         return z_curr
 
-    def _eval_diagnostics(self, t_s: float, x: np.ndarray, z: np.ndarray) -> dict[str, Any]:
+    def reinitialize_algebraic(
+        self,
+        x: np.ndarray,
+        z_guess: np.ndarray,
+        *,
+        ext_params: np.ndarray | None = None,
+        t_s: float = 0.0,
+    ) -> np.ndarray:
+        """Re-synchronize algebraic state ``z`` after runtime external-parameter updates."""
+        p_ext = self._validate_ext_params(ext_params)
+        try:
+            if p_ext is not None:
+                z_sol = self._rootfinder(z_guess, x, 1.0, float(t_s), p_ext)
+            else:
+                z_sol = self._rootfinder(z_guess, x, 1.0, float(t_s))
+            z_out = np.asarray(z_sol, dtype=float).ravel()
+            if np.all(np.isfinite(z_out)):
+                return z_out
+        except Exception:
+            pass
+        return self.initialize_algebraic(x, ext_params=p_ext, t_s=t_s)
+
+    def eval_diagnostics(
+        self,
+        t_s: float,
+        x: np.ndarray,
+        z: np.ndarray,
+        *,
+        ext_params: np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate physical diagnostics and per-cell observables at ``(t_s, x, z)``."""
+        p_ext = self._validate_ext_params(ext_params)
         s = self.model.stack
-        out = self._obs_fn(t_s, x, z)
+        out = self._obs_fn(t_s, x, z, p_ext) if p_ext is not None else self._obs_fn(t_s, x, z)
         v_cell = float(out[0])
         i_load = float(out[1])
         t_arr = np.asarray(out[2], dtype=float).ravel()
@@ -190,6 +308,8 @@ class MacroSolver:
         si_arr = np.asarray(out[4], dtype=float).ravel()
         lam_arr = np.asarray(out[5], dtype=float).ravel()
         pgas_arr = np.asarray(out[6], dtype=float).ravel()
+        co2_arr = np.asarray(out[7], dtype=float).ravel()
+        eta_arr = np.asarray(out[8], dtype=float).ravel()
 
         ccl = s.is_cathode_cl
         cl_both = s.is_anode_cl | s.is_cathode_cl
@@ -203,6 +323,8 @@ class MacroSolver:
             "s_i": si_arr,
             "lam": lam_arr,
             "P_gas": pgas_arr,
+            "c_o2": co2_arr,
+            "eta_cell": eta_arr,
             "max_ccl_ice": float(np.max(si_arr[ccl])),
             "max_ccl_liquid": float(np.max(sl_arr[ccl])),
             "max_ccl_total_sat": float(np.max(si_arr[ccl] + sl_arr[ccl])),
@@ -215,10 +337,28 @@ class MacroSolver:
             "max_pressure_pa": float(np.max(pgas_arr[gas_mask])),
         }
 
+    def _eval_diagnostics(
+        self,
+        t_s: float,
+        x: np.ndarray,
+        z: np.ndarray,
+        *,
+        ext_params: np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        return self.eval_diagnostics(t_s, x, z, ext_params=ext_params)
+
     def _step_idas(
-        self, t_start: float, dt: float, x: np.ndarray, z: np.ndarray
+        self,
+        t_start: float,
+        dt: float,
+        x: np.ndarray,
+        z: np.ndarray,
+        *,
+        ext_params: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        res = self._integrator(x0=x / self._x_scale, z0=z, p=[t_start, dt])
+        p_ext = self._validate_ext_params(ext_params)
+        p_vec: Any = np.concatenate(([t_start, dt], p_ext)) if p_ext is not None else [t_start, dt]
+        res = self._integrator(x0=x / self._x_scale, z0=z, p=p_vec)
         xf = np.asarray(res["xf"], dtype=float).ravel() * self._x_scale
         zf = np.asarray(res["zf"], dtype=float).ravel()
         qf = np.asarray(res["qf"], dtype=float).ravel()
@@ -228,6 +368,49 @@ class MacroSolver:
             )
         return xf, zf, qf
 
+    def step_once(
+        self,
+        t_start: float,
+        dt: float,
+        x: np.ndarray,
+        z: np.ndarray,
+        *,
+        ext_params: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+        """Advance the compiled DAE by ``dt`` seconds with optional external parameters."""
+        x_next, z_next, q_step = self._step_idas(t_start, dt, x, z, ext_params=ext_params)
+        diag_next = self.eval_diagnostics(t_start + dt, x_next, z_next, ext_params=ext_params)
+        return x_next, z_next, q_step, diag_next
+
+    def refine_event(
+        self,
+        t_lo: float,
+        x_lo: np.ndarray,
+        z_lo: np.ndarray,
+        dt_full: float,
+        event: EventSpec,
+        *,
+        ext_params: np.ndarray | None = None,
+    ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
+        """Refine the exact event crossing in ``(t_lo, t_lo + dt_full]`` via bisection."""
+        a = 0.0
+        b = dt_full
+        x_best, z_best, q_best = self._step_idas(t_lo, b, x_lo, z_lo, ext_params=ext_params)
+        diag_best = self.eval_diagnostics(t_lo + b, x_best, z_best, ext_params=ext_params)
+
+        for _ in range(self.options.event_refine_iters):
+            mid = 0.5 * (a + b)
+            if mid <= 1e-12:
+                break
+            xm, zm, qm = self._step_idas(t_lo, mid, x_lo, z_lo, ext_params=ext_params)
+            dm = self.eval_diagnostics(t_lo + mid, xm, zm, ext_params=ext_params)
+            if event.indicator(dm) <= 0.0:
+                b = mid
+                x_best, z_best, q_best, diag_best = xm, zm, qm, dm
+            else:
+                a = mid
+        return t_lo + b, x_best, z_best, q_best, diag_best
+
     def _refine_event(
         self,
         t_lo: float,
@@ -236,24 +419,7 @@ class MacroSolver:
         dt_full: float,
         event: EventSpec,
     ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
-        """Refine the exact event crossing in ``(t_lo, t_lo + dt_full]`` via bisection."""
-        a = 0.0
-        b = dt_full
-        x_best, z_best, q_best = self._step_idas(t_lo, b, x_lo, z_lo)
-        diag_best = self._eval_diagnostics(t_lo + b, x_best, z_best)
-
-        for _ in range(self.options.event_refine_iters):
-            mid = 0.5 * (a + b)
-            if mid <= 1e-12:
-                break
-            xm, zm, qm = self._step_idas(t_lo, mid, x_lo, z_lo)
-            dm = self._eval_diagnostics(t_lo + mid, xm, zm)
-            if event.indicator(dm) <= 0.0:
-                b = mid
-                x_best, z_best, q_best, diag_best = xm, zm, qm, dm
-            else:
-                a = mid
-        return t_lo + b, x_best, z_best, q_best, diag_best
+        return self.refine_event(t_lo, x_lo, z_lo, dt_full, event)
 
     def solve(
         self,
@@ -402,6 +568,32 @@ class MacroSolver:
             )
 
         wall_s = time.perf_counter() - t_wall_start
+        return self.assemble_result(
+            times=times,
+            x_hist=x_hist,
+            z_hist=z_hist,
+            diag_hist=diag_hist,
+            inv0=inv0,
+            quad_cum=quad_cum,
+            termination=termination,
+            wall_s=wall_s,
+        )
+
+    def assemble_result(
+        self,
+        *,
+        times: list[float],
+        x_hist: list[np.ndarray],
+        z_hist: list[np.ndarray],
+        diag_hist: list[dict[str, Any]],
+        inv0: dict[str, float],
+        quad_cum: np.ndarray,
+        termination: TerminationInfo,
+        wall_s: float,
+        extra_closures: dict[str, Any] | None = None,
+        model_protocol_override: str | None = None,
+    ) -> SimulationResult:
+        """Assemble a :class:`SimulationResult` with exact IDAS conservation budgets."""
         times_arr = np.asarray(times, dtype=float)
         x_mat = np.vstack(x_hist)
         z_mat = np.vstack(z_hist)
@@ -418,6 +610,8 @@ class MacroSolver:
         fields["s_i_all"] = np.vstack([d["s_i"] for d in diag_hist])
         fields["lam_all"] = np.vstack([d["lam"] for d in diag_hist])
         fields["P_gas_all"] = np.vstack([d["P_gas"] for d in diag_hist])
+        fields["c_o2_all"] = np.vstack([d["c_o2"] for d in diag_hist])
+        fields["eta_all"] = np.vstack([d["eta_cell"] for d in diag_hist])
 
         scalars: dict[str, np.ndarray] = {
             "voltage_v": np.asarray([d["voltage_v"] for d in diag_hist], dtype=float),
@@ -430,7 +624,7 @@ class MacroSolver:
         }
 
         # Conservation budget audit from exact IDAS quadratures
-        inv_end = self.model.stored_inventories(x_curr)
+        inv_end = self.model.stored_inventories(x_hist[-1])
         budget = _build_budget_report(inv0, inv_end, quad_cum, self.model.thermal_coupled)
 
         # Build RunManifest with output hashes
@@ -439,15 +633,21 @@ class MacroSolver:
             "voltage_v": array_sha256(scalars["voltage_v"]),
             "max_ccl_ice": array_sha256(scalars["max_ccl_ice"]),
         }
-        closures = {
+        closures: dict[str, Any] = {
             "phase_edges": [f"{e.donor}->{e.acceptor}" for e in self.model.phase_graph.edges],
             "gas_transport": self.model.gas_transport_mode,
             "thermal_mode": "coupled" if self.model.thermal_coupled else "isothermal",
             "protocol": self.model.protocol.description(),
             "preset": self.model.preset.name,
         }
+        if extra_closures:
+            closures.update(extra_closures)
         manifest = RunManifest.create(
-            model_protocol=self.model.preset.model_protocol,
+            model_protocol=(
+                model_protocol_override
+                if model_protocol_override is not None
+                else self.model.preset.model_protocol
+            ),
             resolved_parameters=self.model.params.to_manifest_dict(),
             closures=closures,
             solver_options=self.options.to_dict(),

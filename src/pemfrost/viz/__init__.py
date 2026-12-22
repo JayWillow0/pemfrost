@@ -6,6 +6,7 @@ from pemfrost.viz.macro_plots import (
     MacroComparisonCase,
     default_huo_tajiri_cases,
     plot_macro_huo_tajiri_comparison,
+    plot_online_coupling_comparison,
     run_macro_huo_tajiri_cases,
 )
 from pemfrost.viz.micro_pyvista import (
@@ -30,6 +31,7 @@ __all__ = [
     "plot_dynamic_summary_png",
     "plot_macro_huo_tajiri_comparison",
     "plot_mode_a_summary_png",
+    "plot_online_coupling_comparison",
     "render_3d_tube_network_png",
     "render_dynamic_evolution_png",
     "render_ye2019_figure_png",

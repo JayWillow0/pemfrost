@@ -501,3 +501,331 @@ def plot_macro_huo_tajiri_comparison(
         fig.savefig(out_png.with_suffix(".svg"))
     plt.close(fig)
     return out_png
+
+
+def plot_online_coupling_comparison(
+    out_path: str | Path,
+    *,
+    uncoupled_result: SimulationResult,
+    offline_bridge_result: SimulationResult,
+    explicit_coupled: Any,
+    picard_coupled: Any,
+    lambda_init: float = 2.9,
+    save_pdf: bool = False,
+    save_svg: bool = False,
+    dpi: int = 300,
+) -> Path:
+    """Render Nature double-column 2x2 comparison of uncoupled, offline-bridge, and online coupling.
+
+    Panels (183 mm wide):
+    - ``a``: Cell voltage vs. time comparing uncoupled macro, offline one-way bridge,
+      online event-triggered explicit coupling, and online in-step Picard tight coupling
+      against digitized Tajiri (2007) Fig. 9 & Huo (2019) model checkpoints.
+    - ``b``: Spatial ice saturation evolution across coupled cathode CL & MPL slices
+      during the online Picard run (showing CL/MPL interfacial freezing progression).
+    - ``c``: Online micro-to-macro normalized effective O2 diffusivity
+      ``D_eff,k / D_dry,k`` per cathode CL slice.
+    - ``d``: Online micro-to-macro cathode CL active-site availability ``f_ECSA,k``
+      per slice with coupling-iteration telemetry.
+    """
+    plt = _import_matplotlib()
+    apply_nature_style(font_size=7.0, axes_linewidth=0.8)
+
+    out_png = Path(out_path)
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+
+    exp_ref = (
+        TAJIRI2007_FIG9_LAM29_EXP if abs(lambda_init - 2.9) < 0.25 else TAJIRI2007_FIG9_LAM34_EXP
+    )
+    huo_ref = (
+        HUO2019_FIG5A_LAM29_MODEL if abs(lambda_init - 2.9) < 0.25 else HUO2019_FIG4A_LAM34_MODEL
+    )
+
+    fig_w = NATURE_DOUBLE_COL_IN  # 183 mm = 7.20 in
+    fig_h = 126.0 / 25.4  # 126 mm = 4.96 in
+    fig, axes = plt.subplots(
+        2,
+        2,
+        figsize=(fig_w, fig_h),
+        gridspec_kw={"hspace": 0.34, "wspace": 0.24},
+    )
+    ax_a, ax_b = axes[0, 0], axes[0, 1]
+    ax_c, ax_d = axes[1, 0], axes[1, 1]
+
+    # --- Panel a: Voltage comparison across coupling strategies ---
+    ax_a.errorbar(
+        exp_ref.times_s,
+        exp_ref.voltages_v,
+        yerr=exp_ref.voltage_uncertainty_v,
+        fmt="o",
+        color=NATURE_PALETTE["charcoal"],
+        markerfacecolor=NATURE_PALETTE["charcoal"],
+        markeredgecolor="white",
+        markeredgewidth=0.4,
+        markersize=3.6,
+        elinewidth=0.65,
+        capsize=1.4,
+        capthick=0.55,
+        zorder=8,
+        label="Tajiri (2007) exp. (±10 mV)",
+    )
+    ax_a.plot(
+        huo_ref.times_s,
+        huo_ref.voltages_v,
+        linestyle="--",
+        linewidth=0.85,
+        marker="s",
+        markersize=2.8,
+        color=NATURE_PALETTE["neutral_dark"],
+        markerfacecolor="white",
+        markeredgewidth=0.7,
+        zorder=7,
+        label="Huo (2019) model (digitized)",
+    )
+
+    series_a = [
+        (
+            uncoupled_result,
+            "Uncoupled macro (Bruggeman)",
+            NATURE_PALETTE["neutral_mid"],
+            ":",
+            1.3,
+            3,
+        ),
+        (
+            offline_bridge_result,
+            "Offline 1-way bridge (PCHIP)",
+            NATURE_PALETTE["amber"],
+            "-.",
+            1.3,
+            4,
+        ),
+        (
+            explicit_coupled.macro_result,
+            f"Online explicit ({explicit_coupled.n_micro_updates} PNM calls)",
+            NATURE_PALETTE["teal_open"],
+            "--",
+            1.35,
+            5,
+        ),
+        (
+            picard_coupled.macro_result,
+            f"Online Picard tight ({picard_coupled.n_picard_iters_total} iters)",
+            NATURE_PALETTE["blue_main"],
+            "-",
+            1.65,
+            6,
+        ),
+    ]
+    t_max_plot = 0.0
+    for sim, lbl, col, ls, lw, zo in series_a:
+        t_s = sim.times_s
+        v_s = sim.scalars["voltage_v"]
+        t_max_plot = max(t_max_plot, float(t_s[-1]))
+        ax_a.plot(t_s, v_s, color=col, linestyle=ls, linewidth=lw, zorder=zo, label=lbl)
+        if sim.termination.status.startswith("event:"):
+            ax_a.plot(
+                t_s[-1],
+                v_s[-1],
+                marker="X",
+                markersize=3.6,
+                color=col,
+                markeredgecolor="white",
+                markeredgewidth=0.35,
+                zorder=zo + 1,
+            )
+
+    ax_a.set_xlim(0.0, max(t_max_plot * 1.04, 95.0))
+    ax_a.set_ylim(0.28, 0.72)
+    ax_a.set_xlabel("Time (s)", fontsize=7.0)
+    ax_a.set_ylabel("Cell voltage (V)", fontsize=7.0)
+    ax_a.set_title(
+        rf"Coupling comparison ($\lambda_0 = {lambda_init:.1f}$, $-20\ ^\circ$C)",
+        fontsize=7.3,
+        loc="left",
+        pad=4.0,
+        color=NATURE_PALETTE["charcoal"],
+    )
+    ax_a.grid(True, linestyle=":", linewidth=0.45, color="#E2E4E8", zorder=0)
+    ax_a.legend(
+        loc="lower left",
+        fontsize=5.6,
+        frameon=False,
+        handlelength=1.8,
+        handletextpad=0.4,
+        labelspacing=0.28,
+    )
+
+    # --- Panel b: Spatial ice saturation evolution across coupled slices (Picard run) ---
+    m_pic = picard_coupled.macro_result
+    sm = picard_coupled.slice_map
+    t_pic = m_pic.times_s
+    slice_colors = [
+        NATURE_PALETTE["blue_main"],
+        NATURE_PALETTE["teal_open"],
+        NATURE_PALETTE["vermilion"],
+        NATURE_PALETTE["amber"],
+        NATURE_PALETTE["neutral_dark"],
+    ]
+    slice_styles = ["-", "--", "-.", ":", (0, (3, 1, 1, 1))]
+
+    cl_labels = [
+        f"CL slice {k + 1} ({'mem' if k == 0 else ('iface' if k == sm.n_ccl_slices - 1 else 'mid')})"
+        for k in range(sm.n_ccl_slices)
+    ]
+    mpl_labels = [f"MPL slice {k + 1}" for k in range(len(sm.cmpl_cell_indices))]
+    all_labels = cl_labels + mpl_labels
+
+    for k, cid in enumerate(sm.coupled_cell_indices):
+        si_k = m_pic.fields["s_i_all"][:, cid]
+        ax_b.plot(
+            t_pic,
+            si_k,
+            color=slice_colors[k % len(slice_colors)],
+            linestyle=slice_styles[k % len(slice_styles)],
+            linewidth=1.4 if k < sm.n_ccl_slices else 1.1,
+            label=all_labels[k],
+        )
+    ax_b.axhline(0.98, color=NATURE_PALETTE["neutral_mid"], linestyle=":", linewidth=0.7)
+    ax_b.text(
+        2.0,
+        0.995,
+        "Blockage (0.98)",
+        fontsize=5.6,
+        color=NATURE_PALETTE["neutral_dark"],
+        ha="left",
+        va="bottom",
+    )
+    ax_b.set_xlim(0.0, max(float(t_pic[-1]) * 1.04, 95.0))
+    ax_b.set_ylim(0.0, 1.08)
+    ax_b.set_xlabel("Time (s)", fontsize=7.0)
+    ax_b.set_ylabel("Slice ice saturation", fontsize=7.0)
+    ax_b.set_title(
+        "Through-plane ice heterogeneity (online Picard)",
+        fontsize=7.3,
+        loc="left",
+        pad=4.0,
+        color=NATURE_PALETTE["charcoal"],
+    )
+    ax_b.grid(True, linestyle=":", linewidth=0.45, color="#E2E4E8", zorder=0)
+    ax_b.legend(
+        loc="upper left",
+        bbox_to_anchor=(0.0, 0.90),
+        fontsize=5.6,
+        frameon=False,
+        handlelength=1.8,
+        labelspacing=0.25,
+    )
+
+    # --- Panel c: Online micro->macro normalized slice O2 diffusivity ---
+    d_hist = picard_coupled.d_o2_rel_history
+    d_dry = np.maximum(d_hist[0, : sm.n_ccl_slices], 1e-12)
+    for k in range(sm.n_ccl_slices):
+        ax_c.plot(
+            t_pic,
+            d_hist[:, k] / d_dry[k],
+            color=slice_colors[k % len(slice_colors)],
+            linestyle=slice_styles[k % len(slice_styles)],
+            linewidth=1.45,
+            label=cl_labels[k],
+        )
+    # Overlay global PNM relative diffusivity normalized to dry
+    d_glob_norm = picard_coupled.micro_d_global_history / max(
+        float(picard_coupled.micro_d_global_history[0]), 1e-12
+    )
+    ax_c.plot(
+        t_pic,
+        d_glob_norm,
+        color=NATURE_PALETTE["charcoal"],
+        linestyle=":",
+        linewidth=1.2,
+        label="Global CL+MPL PNM",
+    )
+    ax_c.set_xlim(0.0, max(float(t_pic[-1]) * 1.04, 95.0))
+    ax_c.set_ylim(0.0, 1.06)
+    ax_c.set_xlabel("Time (s)", fontsize=7.0)
+    ax_c.set_ylabel(r"Normalized $D_{\mathrm{O_2,eff}} / D_{\mathrm{dry}}$", fontsize=7.0)
+    ax_c.set_title(
+        r"Online PNM $\mathrm{O_2}$ diffusivity feedback",
+        fontsize=7.3,
+        loc="left",
+        pad=4.0,
+        color=NATURE_PALETTE["charcoal"],
+    )
+    ax_c.grid(True, linestyle=":", linewidth=0.45, color="#E2E4E8", zorder=0)
+    ax_c.legend(
+        loc="lower left",
+        fontsize=5.6,
+        frameon=False,
+        handlelength=1.8,
+        labelspacing=0.25,
+    )
+
+    # --- Panel d: Online micro->macro cathode CL ECSA availability ---
+    f_hist = picard_coupled.f_ecsa_history
+    for k in range(sm.n_ccl_slices):
+        ax_d.plot(
+            t_pic,
+            f_hist[:, k],
+            color=slice_colors[k % len(slice_colors)],
+            linestyle=slice_styles[k % len(slice_styles)],
+            linewidth=1.45,
+            label=cl_labels[k],
+        )
+    mean_it = float(np.mean(picard_coupled.picard_iters_per_step[1:]))
+    ax_d.text(
+        0.03,
+        0.06,
+        (
+            f"Picard avg: {mean_it:.2f} iters/step\n"
+            f"Water res: {m_pic.budget.water_rel_residual:.1e}\n"
+            f"Energy res: {m_pic.budget.energy_rel_residual:.1e}"
+        ),
+        transform=ax_d.transAxes,
+        fontsize=5.7,
+        color=NATURE_PALETTE["neutral_dark"],
+        ha="left",
+        va="bottom",
+    )
+    ax_d.set_xlim(0.0, max(float(t_pic[-1]) * 1.04, 95.0))
+    ax_d.set_ylim(0.0, 1.06)
+    ax_d.set_xlabel("Time (s)", fontsize=7.0)
+    ax_d.set_ylabel("Active-site availability (ECSA)", fontsize=7.0)
+    ax_d.set_title(
+        "Online PNM active-site availability feedback",
+        fontsize=7.3,
+        loc="left",
+        pad=4.0,
+        color=NATURE_PALETTE["charcoal"],
+    )
+    ax_d.grid(True, linestyle=":", linewidth=0.45, color="#E2E4E8", zorder=0)
+    ax_d.legend(
+        loc="lower left",
+        bbox_to_anchor=(0.0, 0.24),
+        fontsize=5.6,
+        frameon=False,
+        handlelength=1.8,
+        labelspacing=0.25,
+    )
+
+    for ax, lbl in zip((ax_a, ax_b, ax_c, ax_d), ("a", "b", "c", "d"), strict=True):
+        ax.text(
+            -0.14,
+            1.04,
+            lbl,
+            transform=ax.transAxes,
+            fontsize=8.5,
+            fontweight="bold",
+            ha="left",
+            va="bottom",
+            color="black",
+        )
+
+    fig.subplots_adjust(left=0.095, right=0.985, top=0.93, bottom=0.09)
+    fig.savefig(out_png, dpi=dpi)
+    if save_pdf:
+        fig.savefig(out_png.with_suffix(".pdf"))
+    if save_svg:
+        fig.savefig(out_png.with_suffix(".svg"))
+    plt.close(fig)
+    return out_png

@@ -13,7 +13,7 @@ from pemfrost.macro.protocols import (
     OperatingProtocol,
     PiecewiseProfile,
 )
-from pemfrost.macro.solver import MacroSolver, SolverOptions, solve_macro
+from pemfrost.macro.solver import ExternalCellFieldSpec, MacroSolver, SolverOptions, solve_macro
 from pemfrost.macro.state import FieldSlice, StateRegistry
 
 __all__ = [
@@ -22,6 +22,7 @@ __all__ = [
     "ConstantPower",
     "ConstantVoltage",
     "EventSpec",
+    "ExternalCellFieldSpec",
     "FieldSlice",
     "LayerSpec",
     "LayerStack",
