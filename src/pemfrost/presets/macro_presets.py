@@ -431,6 +431,16 @@ def preset_tajiri2007_minus20c_calibrated() -> Preset:
             ),
         },
     )
+    cal_corrections = tuple(
+        item
+        for item in base.notes.get("documented_corrections", ())
+        if "Unpublished kinetic reference constants" not in str(item)
+    ) + (
+        "Cathode ORR kinetic parameters (alpha = 0.55, a_j0_ref = 1.54e7 A/m^3) are "
+        "calibrated locally to -20 C cold-start data (Tajiri 2007 Fig. 3 Tafel slope "
+        "and Fig. 9 / Huo 2019 Fig. 5a lambda_0 = 2.9 voltage plateau); do not "
+        "extrapolate to warm-cell operation.",
+    )
     return Preset(
         name="tajiri2007_minus20c_calibrated",
         scope="macro",
@@ -448,8 +458,11 @@ def preset_tajiri2007_minus20c_calibrated() -> Preset:
             "S. Huo, K. Jiao, J. W. Park, Applied Energy 233-234 (2019) 776-788 (Fig. 4a, Fig. 5a)",
         ),
         notes={
-            **dict(base.notes),
-            "calibration_target": "Tajiri (2007) Fig. 9 / Huo (2019) Fig. 4a-5a (-20 C, 0.1 A/cm^2, lam0=2.9 & 3.4)",
+            "documented_corrections": cal_corrections,
+            "calibration_target": (
+                "Fitted to Tajiri (2007) Fig. 3 (~90 mV/dec at -20 C) and "
+                "Fig. 9 / Huo (2019) Fig. 5a (lam0 = 2.9 plateau); evaluated on lam0 = 2.9 & 3.4"
+            ),
             "validity_temperature_range_k": (243.15, 268.15),
         },
     )

@@ -124,10 +124,8 @@ class DynamicPNMConfig:
         3.0e-2  # specific Pt exchange current density at orr_t_ref_k [A/m^2_Pt]
     )
     orr_ea_j_per_mol: float = 67000.0  # ORR activation energy [J/mol] (Jiao & Li 2009 / Huo 2019)
-    orr_alpha_c: float = 1.0  # cathodic transfer coefficient [-]
-    orr_tafel_multiplier: float = (
-        2.0  # Tafel slope divisor (~100 mV/dec at 253 K; macro schema default is 1.0) [-]
-    )
+    orr_alpha_c: float = 1.0  # cathodic transfer coefficient (enters via alpha_eff = orr_alpha_c / orr_tafel_multiplier) [-]
+    orr_tafel_multiplier: float = 2.0  # assumption: alpha_eff = 0.5 -> ~100 mV/dec subzero ORR slope at 253 K (cf. Tajiri 2007 ~90 mV/dec) [-]
     orr_c_ref_mol_per_m3: float = 40.88  # reference O2 concentration [mol/m^3]
     orr_t_ref_k: float = 353.15  # reference temperature [K]
     voltage_cutoff_v: float = 0.20  # physical low-voltage shutdown threshold [V]

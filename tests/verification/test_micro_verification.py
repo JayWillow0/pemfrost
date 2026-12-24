@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from pemfrost.diagnostics import audit_network
 from pemfrost.micro import (
     MicroLayerSpec,
@@ -87,6 +89,7 @@ def test_coordination_number_delays_percolation_deactivation() -> None:
     assert sw_high.points[-1].percolating_gas_fraction >= sw_low.points[-1].percolating_gas_fraction
 
 
+@pytest.mark.slow
 def test_10k_pore_cl_mpl_composite_benchmark_exit_gate() -> None:
     """10^4-pore CL+MPL composite run completes in seconds with exact mass and flux conservation."""
     net = build_cl_mpl_composite(n_pores_cl=3500, n_pores_mpl=6500, seed=42)

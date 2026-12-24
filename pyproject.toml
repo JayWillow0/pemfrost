@@ -83,7 +83,7 @@ strict_equality = true
 files = ["src/pemfrost/core", "src/pemfrost/physics"]
 
 [[tool.mypy.overrides]]
-module = ["scipy.*", "casadi.*"]
+module = ["scipy.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

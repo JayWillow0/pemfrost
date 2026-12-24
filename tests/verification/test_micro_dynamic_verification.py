@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from pemfrost.micro import (
     DynamicPNMConfig,
@@ -72,6 +73,7 @@ def test_higher_coordination_delays_deactivation() -> None:
     )
 
 
+@pytest.mark.slow
 def test_10k_pore_dynamic_benchmark() -> None:
     """Full 10,000-pore CL+MPL composite transient cold start completes fast and conserves mass."""
     net = build_cl_mpl_composite(n_pores_cl=4000, n_pores_mpl=6000, seed=42)

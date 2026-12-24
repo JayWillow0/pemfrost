@@ -495,7 +495,11 @@ def build_default_specs() -> dict[str, ParameterSpec]:
         ParameterSpec(
             key="electrochem.cathode.alpha",
             unit="1",
-            description="Cathode effective charge transfer coefficient (n*alpha_c).",
+            description=(
+                "Cathode effective charge transfer coefficient (n*alpha_c); enters BV "
+                "exponent only via the ratio alpha_eff = alpha / tafel_multiplier "
+                "(Tafel slope = ln(10)*R*T / (alpha_eff*F))."
+            ),
             default=1.0,
             bounds=(0.05, 4.0),
             source="Jiao & Li 2009 (n*alpha_c = 1.0; Huo 2019 lists alpha = 0.5)",
@@ -504,7 +508,11 @@ def build_default_specs() -> dict[str, ParameterSpec]:
         ParameterSpec(
             key="electrochem.cathode.tafel_multiplier",
             unit="1",
-            description="Explicit Tafel-slope multiplier for low-T ORR studies.",
+            description=(
+                "Collinear divisor tau on BV exponent (alpha_eff = alpha / tau); "
+                "keep at 1.0 when calibrating alpha directly, or vary tau > 1 for "
+                "sensitivity ablations."
+            ),
             default=1.0,
             bounds=(0.2, 5.0),
             source="assumption",

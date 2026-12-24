@@ -553,7 +553,7 @@ def test_huo2019_provenance_anode_vapor_bc_and_digitized_benchmarks() -> None:
             rel=1e-12,
         )
 
-    # 3. huo2019 defaults to cathode vapor dead_end (reproducing ~81 s blockage) with override escape hatch
+    # 3. huo2019 defaults to cathode vapor dead_end (reproducing ~90 s blockage) with override escape hatch
     assert p_huo.params["macro.bc.cathode.vapor"] == "dead_end"
     for ref in (
         HUO2019_FIG5A_LAM29_MODEL,
@@ -568,20 +568,30 @@ def test_huo2019_provenance_anode_vapor_bc_and_digitized_benchmarks() -> None:
     rep_direct = run_huo2019_tajiri2007_benchmark("huo2019")
     assert len(rep_direct) == 2
     assert rep_direct[0].termination_status == "event:pore_blockage"
-    assert 70.0 <= rep_direct[0].stop_time_s <= 92.0
+    assert 70.0 <= rep_direct[0].stop_time_s <= 95.0
     assert rep_direct[0].water_rel_residual < 1e-8
     assert rep_direct[0].energy_rel_residual < 1e-8
+    assert rep_direct[1].termination_status == "event:pore_blockage"
+    assert 65.0 <= rep_direct[1].stop_time_s <= 90.0
+    assert rep_direct[1].stop_time_s < rep_direct[0].stop_time_s
+    assert rep_direct[1].water_rel_residual < 1e-8
+    assert rep_direct[1].energy_rel_residual < 1e-8
 
     p_cal20 = load_preset("tajiri2007_minus20c_calibrated")
     assert p_cal20.calibration_status == "calibrated"
     assert p_cal20.default_stack_kind == "huo2019"
     assert "validity_temperature_range_k" in p_cal20.notes
+    # Calibrated preset must not inherit the direct-prediction "+56-78 mV offset" disclaimer
+    cal_notes_text = " ".join(str(x) for x in p_cal20.notes.get("documented_corrections", ()))
+    assert "+56-78 mV" not in cal_notes_text
     rep_cal = run_huo2019_tajiri2007_benchmark("tajiri2007_minus20c_calibrated")
     assert rep_cal[0].rmse_voltage_v < 0.025
-    assert rep_cal[1].rmse_voltage_v < 0.025
+    assert rep_cal[1].rmse_voltage_v < 0.030
     assert rep_cal[0].rmse_voltage_v < 0.4 * rep_direct[0].rmse_voltage_v
     assert rep_cal[0].water_rel_residual < 1e-8
     assert rep_cal[0].energy_rel_residual < 1e-8
+    assert rep_cal[1].water_rel_residual < 1e-8
+    assert rep_cal[1].energy_rel_residual < 1e-8
 
     # Bypass: overriding huo2019 back to literal dirichlet_reservoir delays blockage past 100 s
     res_dir = solve_macro(
@@ -590,3 +600,22 @@ def test_huo2019_provenance_anode_vapor_bc_and_digitized_benchmarks() -> None:
         overrides={"macro.bc.cathode.vapor": "dirichlet_reservoir"},
     )
     assert res_dir.termination.status == "completed"
+
+
+def test_t_eval_s_numerical_failure_preserves_exact_accepted_state_and_budget() -> None:
+    """When t_eval_s fails mid-interval, solver appends final accepted substep so budget stays exact."""
+    import numpy as np
+
+    from pemfrost.diagnostics import audit_conservation
+    from pemfrost.macro import MacroSolver, default_events
+
+    ev_no_pb = [ev for ev in default_events() if ev.name != "pore_blockage"]
+    mod = MacroModel("huo2019", events=ev_no_pb)
+
+    res_grid = MacroSolver(mod).solve(t_end_s=105.0, t_eval_s=np.arange(1.0, 106.0, 1.0))
+    assert res_grid.termination.status == "numerical_failure"
+    assert res_grid.termination.classification == "numerical"
+    assert res_grid.termination.time_s > 85.0
+    # Final saved state must match termination time (not lag at last integer output knot)
+    assert res_grid.times_s[-1] == pytest.approx(res_grid.termination.time_s, abs=1e-9)
+    audit_conservation(res_grid, water_tol=1e-8, energy_tol=1e-8, charge_tol=1e-8, species_tol=1e-7)

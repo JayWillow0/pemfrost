@@ -31,9 +31,10 @@ Install it from a clone as described below.
   are audited in micro runs.
 - **No silent clipping or fallback**: typed exceptions, and every termination is
   classified as `physical`, `domain_guard` or `numerical`.
-- **Direct prediction vs calibration**: literature presets keep the published
-  values; calibrated presets are separate, named, and record their fitted degrees
-  of freedom.
+- **Direct prediction vs calibration**: literature presets retain published
+  physical and geometric parameters while explicitly documenting any 1D boundary
+  assumptions and paper errata in preset metadata; calibrated presets are
+  separate, named, and record their fitted degrees of freedom.
 - **Reproducible runs**: every result carries a `RunManifest` with the model
   protocol id, the resolved parameters and their sources, configuration and source
   hashes, and dependency versions.
@@ -262,8 +263,8 @@ with `load_preset(name)`, or pass its name to `solve_macro`.
 | `huo2019` | direct prediction | Huo et al. (2019) parameter set with C²-blended ionomer diffusivity |
 | `huo2019_literal` | direct prediction | Huo et al. (2019) parameter set with the exact discontinuous four-branch correlation |
 | `tajiri2007_supercooled` | direct prediction | Darcy gas pressure, dual Murphy–Koop saturation pressures, Robin vapor boundary conditions and a supercooling trigger |
-| `standard_calibrated`, `huo2019_calibrated` | calibrated (3 degrees of freedom) | Fitted to Tajiri et al. (2007): `electrochem.cathode.a_j0_ref`, `electrochem.contact_resistance`, `electrochem.ecsa.beta_ice` |
-| `tajiri2007_minus20c_calibrated` | calibrated (2 degrees of freedom) | Fitted at −20 °C: `electrochem.cathode.alpha`, `electrochem.cathode.a_j0_ref` |
+| `standard_calibrated`, `huo2019_calibrated` | calibrated (3 degrees of freedom) | Same preset (legacy alias): fitted to Tajiri et al. (2007) Fig. 4 (−10 °C, default MEA stack) on `electrochem.cathode.a_j0_ref`, `electrochem.contact_resistance`, `electrochem.ecsa.beta_ice` |
+| `tajiri2007_minus20c_calibrated` | calibrated (2 degrees of freedom) | Fitted at −20 °C on the Huo (2019) Table 1 MEA stack against Tajiri et al. (2007) Fig. 3 & Fig. 9: `electrochem.cathode.alpha`, `electrochem.cathode.a_j0_ref` |
 | `cl_standard`, `cl_mpl_composite` | micro | 2 000-pore CL and 10 000-pore CL+MPL networks |
 
 ## Literature benchmarks
@@ -290,9 +291,10 @@ data.
 
 - The macro model is 1D through-plane. There are no 2D/3D macroscale models,
   channel CFD, or stack and system models.
-- Direct-prediction presets keep the published values and do not reproduce the
-  reference voltage curves exactly. `examples/plot_macro_tajiri_comparison.py`
-  prints the current RMSE table.
+- Direct-prediction presets retain published physical/geometric parameters
+  (with 1D boundary assumptions and documented paper errata listed in preset
+  metadata) and do not reproduce the reference voltage curves exactly.
+  `examples/plot_macro_tajiri_comparison.py` prints the current RMSE table.
 - A single run does not prove spatial convergence: `res.convergence` is
   `not_established_by_single_run`. Use `run_grid_convergence_study()`.
 - Results from different model protocols (`res.manifest.model_protocol`) must not
