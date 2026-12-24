@@ -485,7 +485,6 @@ __all__ = [
     "list_presets",
     "load_preset",
     "preset_huo2019",
-    "preset_huo2019_calibrated",
     "preset_huo2019_literal",
     "preset_standard",
     "preset_standard_calibrated",

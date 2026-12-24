@@ -19,7 +19,6 @@ from pemfrost.core.manifest import (
     SimulationResult,
     TerminationClassification,
     TerminationInfo,
-    array_sha256,
 )
 from pemfrost.core.parameters import ParameterSet, ParameterSpec, ParameterValue
 from pemfrost.core.registry import (
@@ -51,7 +50,6 @@ __all__ = [
     "Tabulated2D",
     "TerminationClassification",
     "TerminationInfo",
-    "array_sha256",
     "get_correlation",
     "get_preset",
     "list_correlations",

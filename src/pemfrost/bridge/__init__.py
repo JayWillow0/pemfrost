@@ -13,7 +13,6 @@ from pemfrost.bridge.online_coupler import (
     run_online_coupled_cold_start,
 )
 from pemfrost.bridge.table import (
-    SCHEMA_VERSION,
     BridgeSourceMode,
     EffectivePropertyTable,
     pava_isotonic,
@@ -28,7 +27,6 @@ from pemfrost.bridge.upscaling import (
 )
 
 __all__ = [
-    "SCHEMA_VERSION",
     "BridgeSourceMode",
     "DiffusivityBridgeMode",
     "EffectivePropertyTable",
