@@ -402,8 +402,12 @@ class MacroSolver:
             mid = 0.5 * (a + b)
             if mid <= 1e-12:
                 break
-            xm, zm, qm = self._step_idas(t_lo, mid, x_lo, z_lo, ext_params=ext_params)
-            dm = self.eval_diagnostics(t_lo + mid, xm, zm, ext_params=ext_params)
+            try:
+                xm, zm, qm = self._step_idas(t_lo, mid, x_lo, z_lo, ext_params=ext_params)
+                dm = self.eval_diagnostics(t_lo + mid, xm, zm, ext_params=ext_params)
+            except Exception:
+                # Preserve the best valid upper bracket already confirmed to cross the event
+                break
             if event.indicator(dm) <= 0.0:
                 b = mid
                 x_best, z_best, q_best, diag_best = xm, zm, qm, dm
@@ -464,6 +468,7 @@ class MacroSolver:
         dt = min(self.options.dt_initial_s, t_end_s)
         target_idx = 0
         last_diag = diag0
+        n_substep_backoffs = 0
         termination: TerminationInfo | None = None
 
         while t_curr < t_end_s - 1e-12:
@@ -478,11 +483,25 @@ class MacroSolver:
 
             try:
                 x_next, z_next, q_step = self._step_idas(t_curr, step_dt, x_curr, z_curr)
+                diag_next = self._eval_diagnostics(t_curr + step_dt, x_next, z_next)
+                if not (
+                    np.isfinite(diag_next["voltage_v"]) and np.isfinite(diag_next["max_total_sat"])
+                ):
+                    raise SolverConvergenceError(
+                        f"Non-finite diagnostics at t={t_curr + step_dt:.6g}s."
+                    )
             except Exception as exc:
                 # Adaptive substep backoff on stiff transients in both free-step and t_eval_s modes
-                if step_dt > self.options.dt_min_s * 2.0:
+                if step_dt > self.options.dt_min_s * 1.01:
                     dt = max(step_dt * 0.5, self.options.dt_min_s)
+                    n_substep_backoffs += 1
                     continue
+                if t_curr > times[-1] + 1e-12:
+                    # Append final accepted substep so budget inventories match quad_cum & termination time
+                    times.append(t_curr)
+                    x_hist.append(x_curr.copy())
+                    z_hist.append(z_curr.copy())
+                    diag_hist.append(last_diag)
                 termination = TerminationInfo(
                     status="numerical_failure",
                     classification="numerical",
@@ -491,8 +510,6 @@ class MacroSolver:
                     message=f"IDAS step failed at t={t_curr:.4f}s (dt={step_dt:.4g}s): {exc}",
                 )
                 break
-
-            diag_next = self._eval_diagnostics(t_curr + step_dt, x_next, z_next)
 
             # Check terminal events for zero-crossing (positive -> <= 0) against previous substep
             triggered: list[EventSpec] = []
@@ -510,7 +527,10 @@ class MacroSolver:
                 best_ev = triggered[0]
                 best_bundle = (t_curr + step_dt, x_next, z_next, q_step, diag_next)
                 for ev in triggered:
-                    bundle = self._refine_event(t_curr, x_curr, z_curr, step_dt, ev)
+                    try:
+                        bundle = self._refine_event(t_curr, x_curr, z_curr, step_dt, ev)
+                    except Exception:
+                        bundle = (t_curr + step_dt, x_next, z_next, q_step, diag_next)
                     if bundle[0] < best_t:
                         best_t = bundle[0]
                         best_ev = ev
@@ -577,6 +597,7 @@ class MacroSolver:
             quad_cum=quad_cum,
             termination=termination,
             wall_s=wall_s,
+            extra_closures={"n_substep_backoffs": n_substep_backoffs},
         )
 
     def assemble_result(
@@ -592,6 +613,7 @@ class MacroSolver:
         wall_s: float,
         extra_closures: dict[str, Any] | None = None,
         model_protocol_override: str | None = None,
+        seed: int | None = None,
     ) -> SimulationResult:
         """Assemble a :class:`SimulationResult` with exact IDAS conservation budgets."""
         times_arr = np.asarray(times, dtype=float)
@@ -652,6 +674,7 @@ class MacroSolver:
             closures=closures,
             solver_options=self.options.to_dict(),
             config_hash=self.model.params.config_hash(),
+            seed=seed,
             calibration_status=self.model.preset.calibration_status,
             output_hashes=output_hashes,
         )

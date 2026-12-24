@@ -300,7 +300,7 @@ class MacroModel:
             return self.params.evaluate("electrochem.ecsa_availability", s_i, s_l, self.params)
         return self.params.evaluate("electrochem.ecsa_availability", s_i, s_l, self.params)
 
-    def _eval_kinetics(
+    def evaluate_kinetics(
         self,
         side: str,
         c_reactant: Any,
@@ -308,6 +308,7 @@ class MacroModel:
         t_k: Any,
         ecsa_factor: Any,
     ) -> Any:
+        """Evaluate volumetric Faradaic kinetics [A/m^3] for ``'anode'`` or ``'cathode'``."""
         p = self.params
         key = f"electrochem.{side}_kinetics"
         val = p[key]
@@ -368,6 +369,16 @@ class MacroModel:
                 )
             return fn(c_reactant, eta_v, t_k, ecsa_factor, p)
         return p.evaluate(key, c_reactant, eta_v, t_k, ecsa_factor, p)
+
+    def _eval_kinetics(
+        self,
+        side: str,
+        c_reactant: Any,
+        eta_v: Any,
+        t_k: Any,
+        ecsa_factor: Any,
+    ) -> Any:
+        return self.evaluate_kinetics(side, c_reactant, eta_v, t_k, ecsa_factor)
 
     # ------------------------------------------------------------------
     # Full DAE residual & quadrature evaluation (NumPy or CasADi SX)
