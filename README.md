@@ -17,8 +17,8 @@ inspectable, citable and replaceable:
 
 ![pemfrost architecture](docs/source/_static/pemfrost_architecture.jpeg)
 
-`pemfrost` is at version `0.1.0.dev0` (alpha) and is not released on PyPI yet.
-Install it from a clone as described below.
+`pemfrost` is currently in alpha (`0.1.0.dev0`). Install it from source as
+described below.
 
 ## Design principles
 
@@ -63,9 +63,9 @@ git clone https://github.com/JayWillow0/pemfrost.git
 cd pemfrost
 ```
 
-The repository is private, so an HTTPS clone needs a GitHub credential (a
-credential helper or token). With SSH, clone `git@github.com:JayWillow0/pemfrost.git`
-instead. There are no submodules or Git LFS files.
+You can also clone over SSH (`git@github.com:JayWillow0/pemfrost.git`). If
+access is restricted, an HTTPS clone requires GitHub credentials (a credential
+helper or personal access token). There are no submodules or Git LFS files.
 
 ## Prerequisites
 
@@ -96,7 +96,7 @@ clone root.
 | `macro` | CasADi | `macro`, `benchmarks`, `bridge` |
 | `micro` | NetworkX | declared for `micro`; the base install already runs it |
 | `viz` | Matplotlib, PyVista | `viz` and the figure examples |
-| `docs` | Sphinx toolchain | declared in `pyproject.toml`; the repository has no Sphinx sources yet |
+| `docs` | Sphinx toolchain | optional Sphinx documentation build |
 | `dev` | pytest, Ruff, mypy | tests and static checks |
 | `all` | `macro`, `micro`, `viz` | everything except `docs` and `dev` |
 
@@ -233,7 +233,9 @@ The plotting and rendering scripts take `--out <dir>` (default `runs/viz`) and
 .venv/bin/pytest -q
 ```
 
-The test suite runs in about one minute.
+The full test suite runs in about one minute. Use `-m "not slow"` to skip the
+10 000-pore benchmarks during rapid iteration, or `-m slow` to run only those
+benchmarks.
 
 | Directory | Tests |
 | --- | --- |
@@ -242,13 +244,11 @@ The test suite runs in about one minute.
 | `tests/verification/` | Grid convergence, event classification and mechanistic sensitivity checks |
 | `tests/adversarial/` | Bypass attempts against each fix |
 
-To build a wheel:
+To build a wheel locally:
 
 ```bash
 .venv/bin/python -m pip wheel --no-deps -w dist .
 ```
-
-There is no automated release; publishing to PyPI is not set up.
 
 ## Presets
 
@@ -303,8 +303,8 @@ data.
 ## Contributing
 
 Report bugs and request features in
-[GitHub Issues](https://github.com/JayWillow0/pemfrost/issues). There is no
-separate contribution guide yet, so these are the rules:
+[GitHub Issues](https://github.com/JayWillow0/pemfrost/issues). Follow these
+conventions when contributing:
 
 - Write code, comments, docstrings, documentation and commit messages in English.
 - Compute in pure SI. Convert units only at input and output boundaries, and say so.
