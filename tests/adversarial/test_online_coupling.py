@@ -127,9 +127,21 @@ def test_online_explicit_and_picard_conservation_and_slice_isolation() -> None:
         assert res.micro_o2_max_rel_residual < 1e-8
         assert res.d_o2_rel_history.shape == (m.times_s.size, sm.n_slices)
         assert res.f_ecsa_history.shape == (m.times_s.size, sm.n_ccl_slices)
-        # Monotonicity guard: freezing must never inflate slice diffusivity above dry baseline
+        # Exact Rayleigh monotonicity: freezing must never inflate total series or global D_eff
+        dz = sm.slice_thickness_m
+        d_ser = float(np.sum(dz)) / np.sum(dz[None, :] / res.d_o2_rel_history, axis=1)
+        assert float(np.max(d_ser / max(float(d_ser[0]), 1e-12))) <= 1.0 + 1e-6
+        assert (
+            float(
+                np.max(
+                    res.micro_d_global_history / max(float(res.micro_d_global_history[0]), 1e-12)
+                )
+            )
+            <= 1.0 + 1e-6
+        )
+        # Individual slice Dirichlet diffusivity stays bounded (allowing tiny 3D lateral redistribution)
         d_norm = res.d_o2_rel_history / np.maximum(res.d_o2_rel_history[0:1, :], 1e-12)
-        assert float(np.max(d_norm)) <= 1.0 + 1e-3
+        assert float(np.max(d_norm)) <= 1.0 + 1e-2
         audit_conservation(
             m,
             water_tol=1e-7,
@@ -231,3 +243,146 @@ def test_online_coupling_bypasses_monotonic_freezing_ice_wall_and_guards() -> No
     solver_plain = MacroSolver(model)
     with pytest.raises(ValueError, match="without ext_param_spec"):
         solver_plain.initialize_algebraic(x0, ext_params=np.ones(1))
+
+
+def test_online_coupling_picard_nonconvergence_dirichlet_equivalence_and_overflow_resilience() -> (
+    None
+):
+    """Adversarial checks for non-silent Picard convergence, Dirichlet slice D_eff, and overflow."""
+    from pemfrost.macro import SolverOptions, default_events
+
+    net = build_cl_mpl_composite(n_pores_cl=300, n_pores_mpl=450, seed=42)
+    model = MacroModel("tajiri2007_minus20c_calibrated", overrides={"macro.lambda_init": 2.9})
+    coupler = OnlineMacroMicroCoupler(
+        model,
+        net,
+        coupling_config=OnlineCouplingConfig(
+            coupling_mode="picard_tight",
+            use_gibbs_thomson=True,
+            zero_ice_calibration_mode="relative_to_dry",
+        ),
+    )
+    sm = coupler.slice_map
+    lz_tot = float(sm.slice_z_edges_m[-1] - sm.slice_z_edges_m[0])
+
+    # 1. Exact Dirichlet series equivalence: 1D slice series diffusivity == 3D Laplacian d_global
+    t_cold = np.full(sm.n_slices, 253.15, dtype=float)
+    p_cold = np.full(sm.n_slices, 101325.0, dtype=float)
+    eta_c = np.full(sm.n_ccl_slices, -0.45, dtype=float)
+    for si_vec in (
+        np.zeros(sm.n_slices, dtype=float),
+        np.array([0.65, 0.45, 0.25, 0.0, 0.0], dtype=float),
+    ):
+        d_raw, _, d_glob, _, _ = coupler._evaluate_micro_raw(
+            t_slice=t_cold,
+            p_slice=p_cold,
+            s_l_slice=np.zeros(sm.n_slices, dtype=float),
+            s_i_slice=si_vec,
+            eta_ccl_slice=eta_c,
+            c_o2_gdl_mpl=10.0,
+            solve_reactive=False,
+        )
+        d_series = lz_tot / float(np.sum(sm.slice_thickness_m / d_raw))
+        assert d_series == pytest.approx(d_glob, rel=1e-9)
+
+    # 2. Direct invalid saturation inputs raise ParameterError (no silent clipping)
+    with pytest.raises(ParameterError, match="exceeded 1.0"):
+        coupler._assign_slice_saturations(
+            t_cold, np.full(sm.n_slices, 0.6), np.full(sm.n_slices, 0.5)
+        )
+    with pytest.raises(ParameterError, match="Negative slice saturation"):
+        coupler._assign_slice_saturations(
+            t_cold, np.full(sm.n_slices, -0.05), np.zeros(sm.n_slices)
+        )
+
+    # 3. Gibbs-Thomson warm-subzero conservation: unfrozen excess stays as supercooled liquid
+    t_warm_sub = np.full(sm.n_slices, 273.05, dtype=float)  # -0.1 C: only largest pores can freeze
+    si_req = np.array([0.65, 0.65, 0.65, 0.0, 0.0], dtype=float)
+    sl_p, si_p = coupler._assign_slice_saturations(t_warm_sub, np.zeros(sm.n_slices), si_req)
+    assert coupler._last_gt_unfrozen_fraction > 0.25
+    for k in range(sm.n_ccl_slices):
+        p_idx = sm.slice_pore_indices[k]
+        v_k = net.pore_volume[p_idx]
+        tot_sat_k = float(np.sum(v_k * (si_p[p_idx] + sl_p[p_idx])) / np.sum(v_k))
+        assert tot_sat_k == pytest.approx(float(si_req[k]), rel=1e-12)
+
+    # 4. Forced mid-run unrecoverable Picard non-convergence stops with numerical_failure
+    #    and returns all prior valid states with exact conservation budgets
+    res_nc = run_online_coupled_cold_start(
+        "tajiri2007_minus20c_calibrated",
+        net,
+        t_end_s=60.0,
+        overrides={"macro.lambda_init": 2.9},
+        protocol=ConstantCurrent(1000.0),
+        coupling_config=OnlineCouplingConfig(
+            coupling_mode="picard_tight",
+            dt_step_s=2.0,
+            picard_max_iter=1,
+            picard_tol=5e-3,
+        ),
+        solver_options=SolverOptions(dt_min_s=0.5),
+    )
+    m_nc = res_nc.macro_result
+    assert m_nc.termination.status == "numerical_failure"
+    assert m_nc.termination.classification == "numerical"
+    assert "Picard failed to converge" in m_nc.termination.message
+    assert res_nc.n_picard_backoffs >= 1
+    assert m_nc.times_s.size >= 5
+    assert m_nc.times_s[-1] == pytest.approx(m_nc.termination.time_s, abs=1e-9)
+    assert res_nc.max_picard_residual <= 5e-3
+    audit_conservation(m_nc, water_tol=1e-7, energy_tol=1e-7, charge_tol=1e-7, species_tol=1e-6)
+
+    # 5. Normal dt=2.0 s run backs off on stiff step instead of silently accepting unconverged Picard,
+    #    records full micro manifest metadata, and keeps aligned reactive O2 diagnostic near 1000 A/m^2
+    res_dt2 = run_online_coupled_cold_start(
+        "tajiri2007_minus20c_calibrated",
+        net,
+        t_end_s=100.0,
+        overrides={"macro.lambda_init": 2.9},
+        protocol=ConstantCurrent(1000.0),
+        coupling_config=OnlineCouplingConfig(
+            coupling_mode="picard_tight",
+            dt_step_s=2.0,
+            picard_max_iter=8,
+            picard_tol=1e-3,
+        ),
+    )
+    m_dt2 = res_dt2.macro_result
+    assert m_dt2.termination.status == "event:pore_blockage"
+    assert m_dt2.termination.classification == "physical"
+    assert res_dt2.max_picard_residual <= 1e-3
+    # Aligned reactive O2 diagnostic at t=0 matches macro current (no 10x dry basis mismatch)
+    assert 900.0 <= float(res_dt2.micro_reactive_current_history[0]) <= 1100.0
+    assert m_dt2.manifest.seed == 42
+    assert m_dt2.manifest.closures["micro_geometry_hash"] == net.geometry_hash()
+    assert m_dt2.manifest.closures["micro_region_names"] == list(net.region_names)
+    audit_conservation(m_dt2, water_tol=1e-7, energy_tol=1e-7, charge_tol=1e-7, species_tol=1e-6)
+
+    # 6. Mid-run overflow resilience: disabling pore_blockage triggers domain_guard_pore_overflow
+    #    (never crashes with uncaught ParameterError) and returns all valid pre-overflow states
+    ev_no_pb = [ev for ev in default_events() if ev.name != "pore_blockage"]
+    m_ov = MacroModel(
+        "standard",
+        overrides={
+            "macro.t_init": 253.15,
+            "macro.t_ambient": 253.15,
+            "macro.lambda_init": 8.0,
+            "macro.bc.cathode.vapor": "dead_end",
+        },
+        events=ev_no_pb,
+    )
+    res_ov = OnlineMacroMicroCoupler(
+        m_ov,
+        net,
+        coupling_config=OnlineCouplingConfig(
+            coupling_mode="picard_tight",
+            dt_step_s=1.0,
+            ecsa_floor=0.2,
+            d_rel_floor=0.05,
+        ),
+    ).run(t_end_s=80.0)
+    assert res_ov.macro_result.termination.classification in ("domain_guard", "numerical")
+    assert res_ov.macro_result.times_s.size >= 5
+    audit_conservation(
+        res_ov.macro_result, water_tol=1e-7, energy_tol=1e-7, charge_tol=1e-7, species_tol=1e-6
+    )

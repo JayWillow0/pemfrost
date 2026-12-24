@@ -256,6 +256,7 @@ def main() -> None:
     ax_a.set_xscale("log", base=2)
     ax_a.set_xticks(dt_vals)
     ax_a.set_xticklabels([f"{d:g}" for d in dt_vals])
+    ax_a.set_ylim(0.0, max(max(exp_err), max(pic_err)) * 1.32)
     ax_a.set_xlabel("Coupling time step Δt (s)")
     ax_a.set_ylabel("Voltage RMSE vs. fine ref. (mV)")
     ax_a.set_title("Time-step convergence (ref: Δt = 0.25 s)", fontsize=7.2, loc="left", pad=4.0)

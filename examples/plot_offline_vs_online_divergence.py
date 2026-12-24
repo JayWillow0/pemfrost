@@ -470,10 +470,11 @@ def main() -> None:
     ax_c.annotate(
         "Dead-cluster\nshadowing\n" + r"($s_i \approx 0.001$)",
         xy=(35.0, float(np.interp(35.0, t_c, d_on_rel[:, 0]))),
-        xytext=(24.5, 0.74),
-        fontsize=5.2,
+        xytext=(36.0, 0.85),
+        fontsize=5.0,
         color=NATURE_PALETTE["blue_main"],
         ha="center",
+        va="center",
         arrowprops={"arrowstyle": "->", "color": NATURE_PALETTE["blue_main"], "lw": 0.75},
     )
     ax_c.annotate(
@@ -548,7 +549,8 @@ def main() -> None:
     ax_d.set_yticks(y_pos)
     ax_d.set_yticklabels(labels_d, fontsize=5.8)
     ax_d.invert_yaxis()
-    ax_d.set_xlim(-8.8, 10.8)
+    x_min_d = min(-10.8, min(dts_d) - 1.2)
+    ax_d.set_xlim(x_min_d, 10.8)
     ax_d.set_xlabel(r"Runtime bias $t_{\mathrm{online}} - t_{\mathrm{offline}}$ (s)")
     ax_d.set_title(
         "Sign-reversing offline bias across regimes (*mode flip)",
