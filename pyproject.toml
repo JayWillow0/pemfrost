@@ -36,8 +36,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://jaywillow0.github.io/pemfrostWeb/"
-Documentation = "https://jaywillow0.github.io/pemfrostWeb/api/"
+Homepage = "https://jaywillow0.github.io/pemfrost-site/"
+Documentation = "https://jaywillow0.github.io/pemfrost-site/api/"
 Repository = "https://github.com/JayWillow0/pemfrost"
 Issues = "https://github.com/JayWillow0/pemfrost/issues"
 Changelog = "https://github.com/JayWillow0/pemfrost/blob/main/CHANGELOG.md"

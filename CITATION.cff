@@ -9,7 +9,7 @@ authors:
     given-names: Liu
     orcid: "https://orcid.org/0009-0004-8706-6412"
 repository-code: "https://github.com/JayWillow0/pemfrost"
-url: "https://jaywillow0.github.io/pemfrostWeb/"
+url: "https://jaywillow0.github.io/pemfrost-site/"
 abstract: >-
   Open-source, extensible Python framework for simulating sub-zero cold start
   of proton exchange membrane fuel cells (PEMFCs), coupling a 1D through-plane
