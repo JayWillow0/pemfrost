@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+title: "pemfrost: Open-source Python framework for PEM fuel cell cold-start modeling"
+message: "If you use this software in your research, please cite it using the metadata in this file."
+type: software
+version: "0.1.0.dev0"
+license: MIT
+authors:
+  - family-names: Yang
+    given-names: Liu
+    orcid: "https://orcid.org/0009-0004-8706-6412"
+repository-code: "https://github.com/JayWillow0/pemfrost"
+url: "https://jaywillow0.github.io/pemfrostWeb/"
+abstract: >-
+  Open-source, extensible Python framework for simulating sub-zero cold start
+  of proton exchange membrane fuel cells (PEMFCs), coupling a 1D through-plane
+  MEA differential-algebraic model (CasADi and SUNDIALS IDAS) with a 3D T2
+  catalyst-layer and microporous-layer pore-network model sharing pure-SI
+  constitutive physics.
+keywords:
+  - PEMFC
+  - fuel cell
+  - cold start
+  - electrochemistry
+  - DAE
+  - pore network
+  - supercooled water
+  - multiscale modeling
