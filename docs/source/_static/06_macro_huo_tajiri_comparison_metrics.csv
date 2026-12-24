@@ -1,0 +1,11 @@
+lambda_init,case_id,label,preset,status,stop_time_s,v_init_v,v_peak_v,v_end_v,max_ccl_ice_end,bias_vs_huo_mv,rmse_vs_huo_mv,n_overlap_huo,bias_vs_tajiri_mv,rmse_vs_tajiri_mv,n_overlap_tajiri,water_rel_residual,energy_rel_residual
+3.4,calibrated_dead_end,"Calibrated (-20 °C, dead-end BC)",tajiri2007_minus20c_calibrated,event:pore_blockage,82.992,0.6539,0.6671,0.5953,0.9744,14.14,23.73,8,71.16,133.01,9,1.7023225016254674e-11,7.113992830740911e-12
+3.4,calibrated_percolation_ecsa,Calibrated + percolation ECSA cutoff,tajiri2007_minus20c_calibrated,event:voltage_cutoff,78.719,0.6539,0.6675,0.3,0.8744,8.86,16.06,8,67.62,125.8,9,8.047083052460077e-12,2.4610432602013124e-12
+3.4,huo2019_direct,Huo 2019 direct (uncalibrated ORR),huo2019,event:pore_blockage,82.458,0.7144,0.7263,0.6854,0.974,75.95,78.99,8,132.76,175.55,9,1.7659098255799665e-11,8.440007846195717e-13
+3.4,calibrated_robin_bc,Calibrated + Robin vapor BC,tajiri2007_minus20c_calibrated,event:pore_blockage,99.663,0.6539,0.6673,0.6184,0.9755,18.04,29.45,8,74.73,138.14,9,5.892873877179521e-12,7.278069328704989e-13
+3.4,calibrated_dirichlet_rh0,Calibrated + Dirichlet RH = 0%,tajiri2007_minus20c_calibrated,completed,120.0,0.6539,0.6689,0.6543,0.897,19.35,31.49,8,75.98,139.88,9,5.748039356724802e-12,2.038402474722748e-12
+2.9,calibrated_dead_end,"Calibrated (-20 °C, dead-end BC)",tajiri2007_minus20c_calibrated,event:pore_blockage,90.316,0.636,0.6684,0.5978,0.9744,5.95,11.21,9,66.35,123.64,10,2.076011378438891e-11,5.42284270780211e-13
+2.9,calibrated_percolation_ecsa,Calibrated + percolation ECSA cutoff,tajiri2007_minus20c_calibrated,event:voltage_cutoff,86.867,0.636,0.6687,0.3,0.8836,1.05,12.12,9,60.53,115.47,10,2.7610729553889305e-11,5.9845396129342864e-12
+2.9,huo2019_direct,Huo 2019 direct (uncalibrated ORR),huo2019,event:pore_blockage,89.799,0.6969,0.7272,0.6869,0.9741,67.75,68.71,9,128.62,168.11,10,7.937498442989117e-12,3.5567437233254167e-12
+2.9,calibrated_robin_bc,Calibrated + Robin vapor BC,tajiri2007_minus20c_calibrated,event:pore_blockage,109.76,0.636,0.6691,0.6199,0.9755,10.96,17.45,9,72.08,132.1,10,3.719373260813682e-11,1.3979921186846247e-13
+2.9,calibrated_dirichlet_rh0,Calibrated + Dirichlet RH = 0%,tajiri2007_minus20c_calibrated,completed,120.0,0.636,0.6715,0.6619,0.7949,12.24,20.03,9,73.71,134.98,10,4.931616640811431e-11,2.6434171912913985e-12

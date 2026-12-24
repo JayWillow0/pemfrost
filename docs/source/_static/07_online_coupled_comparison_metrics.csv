@@ -1,0 +1,5 @@
+strategy,stop_time_s,status,v_peak_v,v_end_v,max_ccl_ice_end,n_micro_updates,n_picard_iters,wall_time_s,water_rel_residual,energy_rel_residual
+Uncoupled macro (Bruggeman),90.316,event:pore_blockage,0.6684,0.5978,0.9744,0,0,1.672,2.076011378438891e-11,5.42284270780211e-13
+Offline 1-way bridge (PCHIP),89.997,event:pore_blockage,0.669,0.6106,0.9743,0,0,2.079,2.460778673452869e-11,3.109565492231396e-12
+Online explicit event-triggered,88.4,event:pore_blockage,0.6713,0.6163,0.974,80,0,3.319,9.945355147697442e-14,7.728979036077144e-12
+Online in-step Picard tight,88.546,event:pore_blockage,0.6709,0.5795,0.9739,217,216,7.28,1.086446387104469e-11,2.7242749510332824e-12

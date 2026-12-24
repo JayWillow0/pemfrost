@@ -1,0 +1,46 @@
+section,name,param,val1,val2,val3
+grid_convergence,Coarse uniform (2 CL),18,0.390907,0.77963,1.7425375456884145e-13
+grid_convergence,Medium uniform (3 CL),21,0.714016,0.75786,9.12118992836554e-13
+grid_convergence,"Medium graded (4 CL, r=2.5)",26,0.724816,0.7434,2.007781800899082e-13
+grid_convergence,Fine uniform (6 CL),34,0.725623,0.74857,2.5165645621215097e-13
+rev_agglomerate_backbone,N=250,250,0.023018,0.004452,5
+rev_agglomerate_backbone,N=500,500,0.028314,0.002892,5
+rev_agglomerate_backbone,N=1000,1000,0.029411,0.002653,5
+rev_agglomerate_backbone,N=2000,2000,0.02525,0.001038,5
+rev_random_knn,N=250,250,0.003646,0.003619,5
+rev_random_knn,N=500,500,0.00239,0.00077,5
+rev_random_knn,N=1000,1000,0.002642,0.000938,5
+rev_random_knn,N=2000,2000,0.00154,0.000903,5
+scaling,N=500,500,0.0383,0.0341,0.0
+scaling,N=1000,1000,0.1644,0.0587,0.0
+scaling,N=2000,2000,0.5761,0.1306,0.0
+scaling,N=4000,4000,2.379,0.2982,0.0
+scaling,N=6000,6000,5.5087,0.5332,0.0
+conservation,uncoupled_macro:water,0,3.5677864283735785e-11,0.0,0.0
+conservation,uncoupled_macro:energy,0,5.506153059585063e-13,0.0,0.0
+conservation,uncoupled_macro:charge,0,2.3950027146687956e-13,0.0,0.0
+conservation,uncoupled_macro:h2_species,0,1.9652180793391475e-10,0.0,0.0
+conservation,uncoupled_macro:n2_species,0,7.15138606666575e-12,0.0,0.0
+conservation,uncoupled_macro:o2_species,0,1.3443361738622079e-11,0.0,0.0
+conservation,offline_bridge:water,0,2.726303868193758e-11,0.0,0.0
+conservation,offline_bridge:energy,0,1.2251911258239016e-12,0.0,0.0
+conservation,offline_bridge:charge,0,1.6977234433095474e-13,0.0,0.0
+conservation,offline_bridge:h2_species,0,4.675603393994357e-10,0.0,0.0
+conservation,offline_bridge:n2_species,0,2.7194695708767208e-11,0.0,0.0
+conservation,offline_bridge:o2_species,0,4.285566891423304e-11,0.0,0.0
+conservation,online_explicit:water,0,9.314684982641668e-12,0.0,0.0
+conservation,online_explicit:energy,0,2.698488413576654e-12,0.0,0.0
+conservation,online_explicit:charge,0,9.143453401822717e-14,0.0,0.0
+conservation,online_explicit:h2_species,0,4.396931935646623e-10,0.0,0.0
+conservation,online_explicit:n2_species,0,8.448153183831287e-12,0.0,0.0
+conservation,online_explicit:o2_species,0,8.370866059612551e-12,0.0,0.0
+conservation,online_picard:water,0,2.0638976624850098e-13,0.0,0.0
+conservation,online_picard:energy,0,2.8510653721277194e-13,0.0,0.0
+conservation,online_picard:charge,0,3.1759554985898836e-13,0.0,0.0
+conservation,online_picard:h2_species,0,1.2856347303411298e-10,0.0,0.0
+conservation,online_picard:n2_species,0,8.782489137259575e-12,0.0,0.0
+conservation,online_picard:o2_species,0,2.9624135797305944e-11,0.0,0.0
+conservation,dynamic_pnm:water,0,2.692506810566213e-15,0.0,0.0
+conservation,dynamic_pnm:o2_species,0,5.2957276971227705e-15,0.0,0.0
+coupled_30s,online_explicit,22,0.7986974169907626,0.0,0.0
+coupled_30s,online_picard,53,1.4587752080115024,0.0,0.0

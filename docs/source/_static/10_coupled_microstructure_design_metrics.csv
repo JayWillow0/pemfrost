@@ -1,0 +1,27 @@
+panel,case,metric_1,metric_2,note,cl_slice_d_rel_dry_min,cl_slice_d_rel_dry_max,picard_backoffs
+a_coordination,Z=4.0,28.25,2.08,mean_stop_s / sd_stop_s (n=3),,,
+a_coordination,Z=6.0,34.09,0.95,mean_stop_s / sd_stop_s (n=3),,,
+a_coordination,Z=8.0,37.55,0.81,mean_stop_s / sd_stop_s (n=3),,,
+b_porosity_topology,$\varepsilon_{\mathrm{CL}} = 0.30$ (dense CL),39.24,0.3,event:voltage_cutoff,,,
+b_porosity_topology,$\varepsilon_{\mathrm{CL}} = 0.40$ (baseline backbone),43.77,0.3,event:voltage_cutoff,,,
+b_porosity_topology,$\varepsilon_{\mathrm{CL}} = 0.50$ (open CL),47.86,0.3,event:voltage_cutoff,,,
+b_porosity_topology,$\varepsilon_{\mathrm{CL}} = 0.40$ (random k-NN),30.31,0.2998,event:voltage_cutoff,,,
+c_current_divergence,I=1000_A_m2,90.32,78.06,bruggeman_stop_s / online_picard_stop_s,0.0102,0.0195,20
+c_current_divergence,I=2000_A_m2,46.98,39.24,bruggeman_stop_s / online_picard_stop_s,0.0102,0.0195,15
+c_current_divergence,I=3000_A_m2,34.88,28.0,bruggeman_stop_s / online_picard_stop_s,0.0102,0.0195,0
+d_operating_map,T=-10C_lam=2.5,120.0,-7.2,completed,,,
+d_operating_map,T=-10C_lam=2.9,120.0,-7.24,completed,,,
+d_operating_map,T=-10C_lam=3.4,120.0,-7.28,completed,,,
+d_operating_map,T=-10C_lam=4.5,120.0,-7.33,completed,,,
+d_operating_map,T=-15C_lam=2.5,120.0,-11.84,completed,,,
+d_operating_map,T=-15C_lam=2.9,120.0,-11.84,completed,,,
+d_operating_map,T=-15C_lam=3.4,116.57,-11.84,event:pore_blockage,,,
+d_operating_map,T=-15C_lam=4.5,95.21,-11.92,event:pore_blockage,,,
+d_operating_map,T=-20C_lam=2.5,95.3,-16.5,event:pore_blockage,,,
+d_operating_map,T=-20C_lam=2.9,88.62,-16.54,event:pore_blockage,,,
+d_operating_map,T=-20C_lam=3.4,81.4,-16.6,event:pore_blockage,,,
+d_operating_map,T=-20C_lam=4.5,68.69,-16.73,event:pore_blockage,,,
+d_operating_map,T=-25C_lam=2.5,75.33,-21.34,event:pore_blockage,,,
+d_operating_map,T=-25C_lam=2.9,70.47,-21.4,event:pore_blockage,,,
+d_operating_map,T=-25C_lam=3.4,64.74,-21.49,event:pore_blockage,,,
+d_operating_map,T=-25C_lam=4.5,54.53,-21.69,event:pore_blockage,,,

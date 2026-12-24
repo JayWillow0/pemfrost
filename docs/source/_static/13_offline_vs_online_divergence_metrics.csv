@@ -1,0 +1,7 @@
+case,t_offline_s,status_offline,t_online_s,status_online,dt_online_minus_offline_s,voltage_rmse_mv,max_voltage_diff_mv,max_ccl_ice_gradient,mode_flip,t_uncoupled_s,status_uncoupled
+step_010_030_z4,50.23,event:voltage_cutoff,42.0,event:voltage_cutoff,-8.23,7.87,53.35,0.1367,False,49.16,event:voltage_cutoff
+step_005_025_z4,63.36,event:pore_blockage,53.75,event:voltage_cutoff,-9.62,10.72,112.38,0.0301,True,,
+const_010_z6,88.6,event:pore_blockage,88.87,event:pore_blockage,0.27,15.55,112.35,0.5217,False,,
+step_005_025_z6,61.11,event:voltage_cutoff,62.18,event:voltage_cutoff,1.08,14.53,42.43,0.0279,False,,
+thermal_m8c_z6,74.96,event:voltage_cutoff,76.37,event:pore_blockage,1.41,30.77,268.43,0.5825,True,,
+ramp_005_035_z6,48.79,event:voltage_cutoff,49.59,event:voltage_cutoff,0.8,12.73,47.37,0.1339,False,,
