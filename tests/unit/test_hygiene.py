@@ -28,7 +28,13 @@ INTERNAL_PLAN_PATTERNS = [
 
 def _public_text_files() -> list[Path]:
     checked_roots = [REPO_ROOT / "src", REPO_ROOT / "tests", REPO_ROOT / "examples"]
-    single_files = [REPO_ROOT / "pyproject.toml", REPO_ROOT / "README.md"]
+    single_files = [
+        REPO_ROOT / "pyproject.toml",
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "CHANGELOG.md",
+        REPO_ROOT / "CITATION.cff",
+        REPO_ROOT / "docs" / "references.bib",
+    ]
 
     files: list[Path] = [p for p in single_files if p.is_file()]
     this_file = Path(__file__).resolve()
