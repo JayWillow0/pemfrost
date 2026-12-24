@@ -189,3 +189,23 @@ def test_pnm_poiseuille_k_rl_and_rev_metadata_bypasses(tmp_path) -> None:
     # Bypass 3: unknown k_rl_method must raise ParameterError (no silent Corey fallback)
     with pytest.raises(ParameterError, match="k_rl_method"):
         homogenize_effective_properties(sweep_cl, k_rl_method="bogus_method")  # type: ignore[arg-type]
+
+    # Bypass 4: REV-aware include_capillary='auto' omits composite slab capillary closures,
+    # emits UserWarning when explicitly forced on full_slab_effective, and exports on single-layer
+    b_single = to_macro_closures(tbl_pnm)
+    assert "capillary.pc_curve" in b_single.closures
+    assert "capillary.k_rl" in b_single.closures
+
+    b_comp_auto = to_macro_closures(tbl_comp)
+    assert "gas.effective_diffusivity_factor" in b_comp_auto.closures
+    assert "electrochem.ecsa_availability" in b_comp_auto.closures
+    assert "capillary.pc_curve" not in b_comp_auto.closures
+    assert "capillary.k_rl" not in b_comp_auto.closures
+
+    with pytest.warns(UserWarning, match="full_slab_effective"):
+        b_comp_forced = to_macro_closures(tbl_comp, include_capillary=True)
+    assert "capillary.pc_curve" in b_comp_forced.closures
+    assert "capillary.k_rl" in b_comp_forced.closures
+
+    with pytest.raises(ParameterError, match="include_capillary"):
+        to_macro_closures(tbl_comp, include_capillary="invalid")  # type: ignore[arg-type]

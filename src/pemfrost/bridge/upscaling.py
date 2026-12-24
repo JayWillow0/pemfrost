@@ -12,6 +12,7 @@ representations; coupling is strictly one-way (offline table export).
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -410,7 +411,7 @@ def to_macro_closures(
     diffusivity_mode: DiffusivityBridgeMode = "relative_to_dry",
     min_diffusivity_factor: float = 1.0e-5,
     min_ecsa_factor: float = 1.0e-4,
-    include_capillary: bool = True,
+    include_capillary: bool | Literal["auto"] = "auto",
     pc_scale_by_sigma: bool = True,
     ecsa_liquid_weight: float = 0.0,
 ) -> MacroClosureBundle:
@@ -421,8 +422,8 @@ def to_macro_closures(
     for the macroscale extension points:
     - ``gas.effective_diffusivity_factor``
     - ``electrochem.ecsa_availability``
-    - ``capillary.pc_curve`` (when ``include_capillary=True``)
-    - ``capillary.k_rl`` (when ``include_capillary=True``)
+    - ``capillary.pc_curve`` (when capillary export is enabled)
+    - ``capillary.k_rl`` (when capillary export is enabled)
 
     Parameters
     ----------
@@ -437,8 +438,16 @@ def to_macro_closures(
         Strict positive diffusivity floor keeping the macro gas Jacobian non-singular.
     min_ecsa_factor : float
         Strict positive ECSA floor preventing zero-slope numerical stalls in BV kinetics.
-    include_capillary : bool
-        If ``True`` (default), also exports ``capillary.pc_curve`` and ``capillary.k_rl``.
+    include_capillary : bool or 'auto'
+        Controls export of ``capillary.pc_curve`` and ``capillary.k_rl``.
+        - ``'auto'`` (default): exports capillary closures for homogeneous single-layer
+          tables (``rev_scope != 'full_slab_effective'``), and omits them for multi-layer
+          composite or transient slab tables (``rev_scope == 'full_slab_effective'``) to
+          avoid applying slab-integrated breakthrough curves as local per-cell closures
+          across distinct macro layers.
+        - ``True``: always exports capillary closures (emits a ``UserWarning`` when
+          ``rev_scope == 'full_slab_effective'``).
+        - ``False``: exports only gas diffusivity and ECSA closures.
     pc_scale_by_sigma : bool
         If ``True`` (default), scales tabulated ``p_c(s)`` linearly with ``sigma(T) / sigma_ref``.
     ecsa_liquid_weight : float
@@ -458,6 +467,26 @@ def to_macro_closures(
         )
     if ecsa_liquid_weight < 0.0:
         raise ParameterError("ecsa_liquid_weight must be non-negative.")
+
+    rev_scope = str(table.metadata.get("rev_scope", ""))
+    if include_capillary == "auto":
+        export_capillary = rev_scope != "full_slab_effective"
+    elif isinstance(include_capillary, bool):
+        export_capillary = include_capillary
+        if export_capillary and rev_scope == "full_slab_effective":
+            warnings.warn(
+                "Exporting capillary.pc_curve and capillary.k_rl from a 'full_slab_effective' "
+                "composite/transient table applies slab-integrated breakthrough curves as local "
+                "per-cell constitutive laws across all macro layers, which can double-count "
+                "hydrophobic MPL barriers or flatten layer contact-angle jumps. Prefer single-layer "
+                "REV homogenization for capillary closures or pass include_capillary=False.",
+                UserWarning,
+                stacklevel=2,
+            )
+    else:
+        raise ParameterError(
+            f"include_capillary must be bool or 'auto', got {include_capillary!r}."
+        )
 
     # Ensure curves passed to PCHIP are strictly monotone and strictly bounded above floors
     y_d_raw = (
@@ -557,7 +586,7 @@ def to_macro_closures(
         "gas.effective_diffusivity_factor": tab_d,
         "electrochem.ecsa_availability": tab_ecsa,
     }
-    if include_capillary:
+    if export_capillary:
         closures["capillary.pc_curve"] = _capillary_pc_curve
         closures["capillary.k_rl"] = _capillary_k_rl
         tab_map["capillary.pc_curve"] = tab_pc

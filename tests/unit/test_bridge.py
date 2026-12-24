@@ -79,7 +79,8 @@ def test_homogenize_mode_b_dynamic() -> None:
 
 def test_to_macro_closures_numpy_casadi_parity_and_lint() -> None:
     """Exported PCHIP closures match exactly between NumPy and CasADi SX and pass lint_model."""
-    net = build_cl_mpl_composite(n_pores_cl=180, n_pores_mpl=240, seed=42)
+    # Single-layer homogeneous CL table -> include_capillary='auto' exports all 4 closures
+    net = build_cl_standard(n_pores=180, seed=42)
     sweep = run_mode_a_sweep(
         net,
         sat_levels=(0.0, 0.15, 0.35, 0.60, 0.85),
@@ -87,6 +88,7 @@ def test_to_macro_closures_numpy_casadi_parity_and_lint() -> None:
         save_snapshots=False,
     )
     table = homogenize_effective_properties(sweep, n_grid=15, n_pc_grid=21)
+    assert table.metadata["rev_scope"] == "homogeneous_single_layer"
     bundle = to_macro_closures(table, diffusivity_mode="relative_to_dry")
 
     # Verify exact NumPy vs CasADi SX value parity across interior saturation points

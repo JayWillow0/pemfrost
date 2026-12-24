@@ -77,7 +77,9 @@ def main() -> None:
         save_snapshots=False,
     )
     table = homogenize_effective_properties(sweep, saturation_basis="cl")
-    bundle = to_macro_closures(table, diffusivity_mode="relative_to_dry")
+    # Match closure parity with online coupling (O2 diffusivity + ECSA only;
+    # avoid applying full-slab CL+MPL capillary breakthrough curves per-cell).
+    bundle = to_macro_closures(table, diffusivity_mode="relative_to_dry", include_capillary=False)
     res_off = solve_macro(
         preset,
         t_end_s=args.t_end,
