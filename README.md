@@ -201,6 +201,8 @@ Each script in `examples/` is runnable from the clone root:
 
 | Script | What it shows | Output under `runs/` | Runtime* |
 | --- | --- | --- | --- |
+| `quickstart_custom_diffusivity.py` | Four-form `ParameterSet`, custom `ops`-based diffusivity, `@register_correlation`, and `lint_model` smoothness checks | — (console) | < 1 s |
+| `quickstart_solver_and_results.py` | `ConstantCurrent` / `PiecewiseProfile`, `SolverOptions`, `EventSpec`, field extraction, and `format_budget_table` conservation audit | — (console) | ≈ 2 s |
 | `macro_cold_start_ablation.py` | Lints five presets, then runs one cold start, the 7-case mechanism ablation suite and a grid-convergence study | — (console) | ≈ 16 s |
 | `bridge_micro_to_macro.py` | Offline bridge end to end: homogenize, save and reload the JSON table, export closures, compare baseline and bridged runs | `bridge/cl_mpl_effective_props.json` | ≈ 4 s |
 | `online_coupled_cold_start.py` | Uncoupled, offline-bridged, online explicit and online Picard cold starts | `viz/07_online_coupled_comparison.png`, `viz/08_online_coupled_micro_evolution.png`, metrics CSV, VTP | ≈ 20 s |
