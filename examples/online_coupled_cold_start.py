@@ -20,6 +20,8 @@ import argparse
 import csv
 from pathlib import Path
 
+import numpy as np
+
 from pemfrost.bridge import (
     OnlineCouplingConfig,
     homogenize_effective_properties,
@@ -30,6 +32,108 @@ from pemfrost.diagnostics import audit_conservation
 from pemfrost.macro import ConstantCurrent, SolverOptions, solve_macro
 from pemfrost.micro import build_cl_mpl_composite, export_vtp, run_mode_a_sweep
 from pemfrost.viz import plot_online_coupling_comparison, render_dynamic_evolution_png
+
+
+def _snapshot_audit_rows(res) -> list[dict[str, object]]:
+    """Per-snapshot state of the catalyst layer behind the tube-rendering figure.
+
+    Ice saturation, pore accessibility, and O2 concentration are pore-volume-weighted
+    over all CL pores. Half-layer Pt activity is Pt-area-weighted over the
+    membrane-side and interface-side halves of the CL, consistent with
+    ``active_pt_ratio`` and the slice ``f_ecsa`` feedback. The diffusivity refers to
+    the whole CL + MPL network and is normalized by the first snapshot.
+    """
+    net = res.network
+    in_cl = net.region_id == net.region_names.index("CL")
+    edges = np.asarray(res.slice_map.slice_z_edges_m, dtype=float)
+    z_mid = 0.5 * (edges[0] + edges[int(np.sum(res.slice_map.slice_is_cl))])
+    z = net.pore_coords[:, 2]
+    vol_all = np.asarray(net.pore_volume, dtype=float)
+    vol_cl = vol_all[in_cl]
+    v_cl = float(np.sum(vol_cl))
+    pt_area = np.asarray(net.pore_props["pt_area_m2"], dtype=float)
+    near_membrane = in_cl & (z < z_mid)
+    near_interface = in_cl & (z >= z_mid)
+    pt_mem = pt_area[near_membrane]
+    pt_iface = pt_area[near_interface]
+    w_pt_mem = float(np.sum(pt_mem))
+    w_pt_iface = float(np.sum(pt_iface))
+    d_dry: float | None = None
+    rows: list[dict[str, object]] = []
+    for t_key in sorted(res.snapshots):
+        snap = res.snapshots[t_key]
+        percolation = snap.transport.percolation
+        state = np.asarray(percolation.pore_state)[in_cl]
+        activity = np.asarray(percolation.pore_pt_activity, dtype=float)
+        c_o2 = np.asarray(snap.c_o2_pore, dtype=float) / max(float(snap.c_o2_gdl_mol_per_m3), 1e-30)
+        d_raw = float(snap.transport.relative_diffusivity)
+        if d_dry is None:
+            d_dry = d_raw
+        c_o2_cl = c_o2[in_cl]
+        finite_cl = np.isfinite(c_o2_cl)
+        v_fin = float(np.sum(vol_cl[finite_cl]))
+        rows.append(
+            {
+                "time_s": round(float(snap.time_s), 4),
+                "cl_ice_saturation": float(np.sum(vol_cl * snap.s_i_pore[in_cl]) / v_cl),
+                "cl_volume_fraction_accessible": float(np.sum(vol_cl[state == 0]) / v_cl),
+                "cl_volume_fraction_plugged": float(np.sum(vol_cl[state == 1]) / v_cl),
+                "cl_volume_fraction_isolated": float(np.sum(vol_cl[state == 2]) / v_cl),
+                "network_percolating_gas_fraction": float(percolation.percolating_gas_fraction),
+                "active_pt_ratio": float(percolation.active_pt_ratio),
+                "pt_loss_plugged": float(percolation.pt_loss_plugged),
+                "pt_loss_isolated": float(percolation.pt_loss_inaccessible),
+                "pt_activity_membrane_side": (
+                    float(np.sum(pt_mem * activity[near_membrane]) / w_pt_mem)
+                    if w_pt_mem > 0.0
+                    else 0.0
+                ),
+                "pt_activity_interface_side": (
+                    float(np.sum(pt_iface * activity[near_interface]) / w_pt_iface)
+                    if w_pt_iface > 0.0
+                    else 0.0
+                ),
+                "cl_mean_o2_over_gdl": (
+                    float(np.sum(vol_cl[finite_cl] * c_o2_cl[finite_cl]) / v_fin)
+                    if v_fin > 0.0
+                    else float("nan")
+                ),
+                "network_relative_diffusivity": d_raw,
+                "network_relative_diffusivity_to_dry": d_raw / max(d_dry, 1e-30),
+            }
+        )
+    return rows
+
+
+def _slice_history_rows(res) -> list[dict[str, object]]:
+    """Through-plane slice histories of the coupled run behind panels b-d of the comparison figure.
+
+    Slices are numbered from the membrane towards the GDL and ``is_cl`` marks the
+    catalyst-layer slices. Diffusivities are normalized by the first value of each
+    slice and of the whole network, respectively.
+    """
+    m = res.macro_result
+    s_i = m.fields["s_i_all"][:, res.slice_map.coupled_cell_indices]
+    d_rel = res.d_o2_rel_history / np.maximum(res.d_o2_rel_history[0], 1.0e-12)
+    f_ecsa = res.f_ecsa_history
+    d_global = np.asarray(res.micro_d_global_history, dtype=float)
+    d_global = d_global / max(float(d_global[0]), 1.0e-30)
+    is_cl = np.asarray(res.slice_map.slice_is_cl, dtype=bool)
+    n_times = min(len(m.times_s), s_i.shape[0], d_rel.shape[0], f_ecsa.shape[0], d_global.size)
+    rows: list[dict[str, object]] = []
+    for i in range(n_times):
+        row: dict[str, object] = {"time_s": round(float(m.times_s[i]), 4)}
+        n_cl_seen = 0
+        for j in range(len(is_cl)):
+            row[f"s_i_slice_{j + 1}"] = float(s_i[i, j])
+            row[f"d_rel_slice_{j + 1}"] = float(d_rel[i, j])
+            row[f"slice_{j + 1}_is_cl"] = int(is_cl[j])
+            if is_cl[j]:
+                row[f"f_ecsa_slice_{j + 1}"] = float(f_ecsa[i, n_cl_seen])
+                n_cl_seen += 1
+        row["d_rel_global"] = float(d_global[i])
+        rows.append(row)
+    return rows
 
 
 def main() -> None:
@@ -199,6 +303,20 @@ def main() -> None:
         writer.writeheader()
         writer.writerows(csv_rows)
 
+    audit_path = out_dir / "08_online_coupled_micro_evolution_metrics.csv"
+    audit_rows = _snapshot_audit_rows(res_pic)
+    with audit_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(audit_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(audit_rows)
+
+    history_path = out_dir / "07_online_coupled_comparison_slice_history.csv"
+    history_rows = _slice_history_rows(res_pic)
+    with history_path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(history_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(history_rows)
+
     saved = plot_online_coupling_comparison(
         out_png,
         uncoupled_result=res_unc,
@@ -222,6 +340,8 @@ def main() -> None:
         save_svg=args.svg,
     )
     print(f"Saved micro cloud-map figure: {saved_micro}")
+    print(f"Saved snapshot audit: {audit_path}")
+    print(f"Saved slice histories: {history_path}")
 
     t_last = sorted(res_pic.snapshots.keys())[-1]
     snap_last = res_pic.snapshots[t_last]

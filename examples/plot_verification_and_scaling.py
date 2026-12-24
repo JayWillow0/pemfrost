@@ -289,6 +289,59 @@ def main() -> None:
                 "val3": 0.0,
             }
         )
+    # Panel c conservation residuals and the panel d cost of the two 30 s coupled runs
+    for mode_name, result in (
+        ("uncoupled_macro", r_macro),
+        ("offline_bridge", r_offline),
+        ("online_explicit", r_exp.macro_result),
+        ("online_picard", r_pic.macro_result),
+    ):
+        budgets = [
+            ("water", result.budget.water_rel_residual),
+            ("energy", result.budget.energy_rel_residual),
+            ("charge", result.budget.charge_rel_residual),
+        ]
+        budgets += [
+            (f"{species}_species", residual)
+            for species, residual in sorted(result.budget.species_rel_residuals.items())
+        ]
+        for budget_name, residual in budgets:
+            csv_rows.append(
+                {
+                    "section": "conservation",
+                    "name": f"{mode_name}:{budget_name}",
+                    "param": 0,
+                    "val1": float(residual),
+                    "val2": 0.0,
+                    "val3": 0.0,
+                }
+            )
+    for budget_name, residual in (
+        ("water", r_dyn.budget.water_rel_residual),
+        ("o2_species", r_dyn.budget.max_o2_flux_rel_residual),
+    ):
+        csv_rows.append(
+            {
+                "section": "conservation",
+                "name": f"dynamic_pnm:{budget_name}",
+                "param": 0,
+                "val1": float(residual),
+                "val2": 0.0,
+                "val3": 0.0,
+            }
+        )
+    for mode_name, coupled in (("online_explicit", r_exp), ("online_picard", r_pic)):
+        csv_rows.append(
+            {
+                "section": "coupled_30s",
+                "name": mode_name,
+                "param": coupled.n_micro_updates,
+                "val1": coupled.wall_time_s,
+                "val2": 0.0,
+                "val3": 0.0,
+            }
+        )
+
     with out_csv.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=["section", "name", "param", "val1", "val2", "val3"])
         writer.writeheader()
@@ -317,11 +370,11 @@ def main() -> None:
     ax_a.set_ylabel("Cell voltage (V)")
     ax_a.set_title("Macroscale spatial mesh convergence", fontsize=7.3, loc="left", pad=4.0)
     ax_a.grid(True, linestyle=":", linewidth=0.45, color="#E2E4E8")
-    ax_a.legend(loc="lower right", fontsize=5.5, frameon=False, handlelength=1.8, labelspacing=0.28)
+    ax_a.legend(loc="lower left", fontsize=5.4, frameon=False, handlelength=1.8, labelspacing=0.26)
 
     # Panel b: REV scaling & topology comparison
     ax_b.axhspan(
-        0.01, 0.05, color="#E4EFF8", alpha=0.7, zorder=0, label="Realistic CL range (0.01–0.05)"
+        0.01, 0.05, color="#E4EFF8", alpha=0.7, zorder=0, label="Assumed CL range (0.01–0.05)"
     )
     x_pos = np.asarray(n_pores_list, dtype=float)
     m_agg, s_agg = rev_stats["agglomerate_backbone"]
@@ -357,12 +410,12 @@ def main() -> None:
     ax_b.set_xticks(n_pores_list)
     ax_b.set_xticklabels([str(n) for n in n_pores_list])
     ax_b.xaxis.set_minor_formatter(NullFormatter())
-    ax_b.set_ylim(5e-4, 0.12)
+    ax_b.set_ylim(5e-4, 0.25)
     ax_b.set_xlabel("Number of CL pores (N)")
     ax_b.set_ylabel(r"Dry $D_{\mathrm{eff},z} / D_{\mathrm{mol}}$")
     ax_b.set_title("Microscale REV invariance (mean ± SD)", fontsize=7.3, loc="left", pad=4.0)
     ax_b.grid(True, which="major", linestyle=":", linewidth=0.45, color="#E2E4E8")
-    ax_b.legend(loc="lower left", fontsize=5.5, frameon=False, handlelength=1.8, labelspacing=0.25)
+    ax_b.legend(loc="upper right", fontsize=5.3, frameon=False, handlelength=1.8, labelspacing=0.22)
 
     # Panel c: Conservation residuals grouped bar chart
     x_c = np.arange(len(cons_modes))

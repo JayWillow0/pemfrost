@@ -53,6 +53,13 @@ def _voltage_rmse_mv(
     return float(np.sqrt(np.mean((vt - vr) ** 2)) * 1e3)
 
 
+def _first_time_below(time_s: np.ndarray, values: np.ndarray, threshold: float) -> float:
+    """First output time at which ``values`` falls below ``threshold``; ``nan`` if never."""
+    t = np.asarray(time_s, dtype=float)
+    below = np.flatnonzero(np.asarray(values, dtype=float) < threshold)
+    return float(t[int(below[0])]) if below.size else float("nan")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Run online coupling time-step convergence and Pareto benchmark (Fig. 12)."
@@ -215,9 +222,65 @@ def main() -> None:
         for dt_s, err in zip(dt_vals, pic_err, strict=True)
     ]
 
+    # Fine reference run and per-step Picard effort behind panel d
+    csv_rows.append(
+        {
+            "study": "reference",
+            "mode": "picard_tight",
+            "param": 0.25,
+            "rmse_mv": 0.0,
+            "stop_s": round(float(res_ref.macro_result.termination.time_s), 3),
+            "pnm_calls": res_ref.n_micro_updates,
+            "wall_s": round(res_ref.wall_time_s, 3),
+        }
+    )
+    for param, coupled in ((0.25, res_ref), (1.0, pic_runs[1.0])):
+        iters = np.asarray(coupled.picard_iters_per_step, dtype=int)[1:]
+        t_run = np.asarray(coupled.macro_result.times_s, dtype=float)[1:]
+        d_all = np.asarray(coupled.micro_d_global_history, dtype=float)
+        d_norm = d_all[1:] / d_all[0] if d_all[0] > 0.0 else np.full(d_all.size - 1, np.nan)
+        effort = [
+            ("picard_max_iters", float(np.max(iters))),
+            ("picard_mean_iters", float(np.mean(iters))),
+            ("picard_backoffs", float(coupled.n_picard_backoffs)),
+        ]
+        for k in range(int(np.max(iters)) + 1):
+            with_k = iters == k
+            effort.append((f"steps_with_{k}_iters", float(np.sum(with_k))))
+            if np.any(with_k):
+                effort.append((f"first_time_with_{k}_iters", float(np.min(t_run[with_k]))))
+                effort.append((f"last_time_with_{k}_iters", float(np.max(t_run[with_k]))))
+                effort.append((f"d_norm_min_with_{k}_iters", float(np.min(d_norm[with_k]))))
+                effort.append((f"d_norm_max_with_{k}_iters", float(np.max(d_norm[with_k]))))
+        effort += [
+            (f"first_time_below_{thr:g}", _first_time_below(t_run, d_norm, thr))
+            for thr in (0.9, 0.5, 0.2, 0.1)
+        ]
+        for metric, value in effort:
+            csv_rows.append(
+                {
+                    "study": "picard_effort",
+                    "mode": "picard_tight",
+                    "param": param,
+                    "metric": metric,
+                    "value": value,
+                }
+            )
+
     with out_csv.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(
-            f, fieldnames=["study", "mode", "param", "rmse_mv", "stop_s", "pnm_calls", "wall_s"]
+            f,
+            fieldnames=[
+                "study",
+                "mode",
+                "param",
+                "rmse_mv",
+                "stop_s",
+                "pnm_calls",
+                "wall_s",
+                "metric",
+                "value",
+            ],
         )
         writer.writeheader()
         writer.writerows(csv_rows)

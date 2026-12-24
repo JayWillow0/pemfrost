@@ -37,6 +37,23 @@ def _import_plt():
     return plt
 
 
+def _result_row(case_name: str, result) -> dict[str, object]:
+    """One metrics row of a macroscale run: termination, final state, budgets and temperature."""
+    temp_c = result.scalars["mean_temp_k"] - 273.15
+    return {
+        "case_name": case_name,
+        "status": result.termination.status,
+        "stop_time_s": round(float(result.termination.time_s), 3),
+        "v_final_v": round(float(result.scalars["voltage_v"][-1]), 4),
+        "max_ccl_ice": round(float(np.max(result.scalars["max_ccl_ice"])), 4),
+        "peak_ccl_liquid": round(float(np.max(result.scalars["max_ccl_liquid"])), 4),
+        "water_rel_residual": result.budget.water_rel_residual,
+        "energy_rel_residual": result.budget.energy_rel_residual,
+        "mean_temp_end_c": round(float(temp_c[-1]), 3),
+        "mean_temp_max_c": round(float(temp_c.max()), 3),
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Run macroscale multiphysics mechanism ablation and plot Fig. 11."
@@ -212,20 +229,42 @@ def main() -> None:
         t_init_k=253.15, lambda_init=6.0, current_density_a_per_m2=1000.0, t_end_s=80.0
     )
 
+    # Panels a, b and c: one row per run, so that every plotted curve has source data
+    panel_tags = (
+        (
+            "a",
+            ("equilibrium_gate_0.05K", "supercooling_trigger_5K", "supercooling_trigger_12K"),
+            nuc_runs,
+        ),
+        (
+            "b",
+            (
+                "isobaric_fick_ionomer_product",
+                "darcy_ionomer_product",
+                "darcy_direct_liquid_product",
+                "darcy_vapor_product",
+            ),
+            trans_runs,
+        ),
+        (
+            "c",
+            (
+                "T-10C_0.20Acm-2_coupled",
+                "T-10C_0.20Acm-2_isothermal",
+                "T-20C_0.10Acm-2_coupled",
+                "T-20C_0.10Acm-2_isothermal",
+            ),
+            therm_runs,
+        ),
+    )
+    panel_rows: list[dict[str, object]] = []
+    for panel, tags, runs in panel_tags:
+        panel_rows += [
+            _result_row(f"{panel}_{tag}", run[3]) for tag, run in zip(tags, runs, strict=True)
+        ]
+
     with out_csv.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(
-            f,
-            fieldnames=[
-                "case_name",
-                "status",
-                "stop_time_s",
-                "v_final_v",
-                "max_ccl_ice",
-                "peak_ccl_liquid",
-                "water_rel_residual",
-                "energy_rel_residual",
-            ],
-        )
+        writer = csv.DictWriter(f, fieldnames=list(panel_rows[0]))
         writer.writeheader()
         for a in ablation:
             writer.writerow(
@@ -238,8 +277,11 @@ def main() -> None:
                     "peak_ccl_liquid": round(a.peak_ccl_liquid, 4),
                     "water_rel_residual": a.water_rel_residual,
                     "energy_rel_residual": a.energy_rel_residual,
+                    "mean_temp_end_c": "",
+                    "mean_temp_max_c": "",
                 }
             )
+        writer.writerows(panel_rows)
 
     # ------------------------------------------------------------------
     # Render 2x2 Nature double-column figure

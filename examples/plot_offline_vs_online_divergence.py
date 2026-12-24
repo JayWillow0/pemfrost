@@ -7,17 +7,22 @@ cell-local offline PCHIP homogenization breaks down relative to in-time-step
 two-way Picard coupling:
 
 - a: Stepped-load cold start on low-connectivity CL (Z = 4, 0.10 -> 0.30 A cm^-2
-  at t = 20 s, -20 degC), showing +7.2 s unsafe runtime overprediction by the
-  offline lookup table.
+  at t = 20 s, -20 degC), showing the runtime overprediction of the offline
+  lookup table.
 - b: Non-uniform spatial freezing with self-heating (T_0 = -8 degC, 0.20 A cm^-2,
-  lambda_0 = 4.0) against an offline table homogenized at -20 degC, exposing a
-  303 mV peak voltage discrepancy and termination-mode flip.
+  lambda_0 = 4.0) against an offline table homogenized at -20 degC, exposing the
+  voltage discrepancy and termination-mode flip.
 - c: Mechanistic slice-level audit (from panel b) comparing actual 3D non-local
   online diffusivity against cell-local offline evaluation on identical slice ice
   saturations, isolating upstream dead-cluster shadowing and dynamic Gibbs-Thomson
   pore selectivity.
 - d: Summary of sign-reversing offline runtime bias (t_online - t_offline) and peak
   voltage error across six variable-load, connectivity, and thermal-shift regimes.
+
+Source data are written next to the figure: ``<stem>_metrics.csv`` holds the
+per-regime run times and voltage errors, and ``<stem>_slice_audit.csv`` holds the
+panel c time series (slice ice saturations, in-step and cell-local diffusivities,
+and temperatures). The panel c annotations are evaluated from these series.
 
 Usage
 -----
@@ -97,6 +102,117 @@ def _voltage_discrepancy_mv(res_off, res_on) -> tuple[float, float]:
     v_on = np.interp(tg, res_on.times_s, res_on.scalars["voltage_v"])
     diff_mv = np.abs(v_off - v_on) * 1.0e3
     return float(np.sqrt(np.mean(diff_mv**2))), float(np.max(diff_mv))
+
+
+# A cell-local lookup at or below this fraction of its dry value is treated as cut off.
+LOOKUP_CUTOFF_FRACTION = 0.01
+# A slice with ice saturation below this value counts as ice-free.
+ICE_FREE_SATURATION = 0.01
+
+METRICS_FIELDNAMES: tuple[str, ...] = (
+    "case",
+    "t_offline_s",
+    "status_offline",
+    "t_online_s",
+    "status_online",
+    "dt_online_minus_offline_s",
+    "voltage_rmse_mv",
+    "max_voltage_diff_mv",
+    "max_ccl_ice_gradient",
+    "mode_flip",
+    "t_uncoupled_s",
+    "status_uncoupled",
+)
+
+
+def write_metrics_csv(path: Path, rows: list[dict[str, object]]) -> None:
+    """Write per-regime metrics with an explicit schema independent of row ordering."""
+    with path.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=list(METRICS_FIELDNAMES))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def lookup_cutoff_time_s(
+    time_s: np.ndarray, lookup_fraction: np.ndarray, threshold: float = LOOKUP_CUTOFF_FRACTION
+) -> float:
+    """Time at which a cell-local lookup curve first falls to ``threshold``.
+
+    The crossing is interpolated linearly between the bracketing output times.
+    Returns ``nan`` when the curve never reaches the threshold.
+    """
+    t = np.asarray(time_s, dtype=float)
+    y = np.asarray(lookup_fraction, dtype=float)
+    reached = np.flatnonzero(y <= threshold)
+    if reached.size == 0:
+        return float("nan")
+    k = int(reached[0])
+    if k == 0:
+        return float(t[k])
+    drop = y[k - 1] - y[k]
+    if not np.isfinite(drop) or drop <= 0.0:
+        return float(t[k])
+    return float(t[k - 1] + (y[k - 1] - threshold) / drop * (t[k] - t[k - 1]))
+
+
+def shadowing_time_s(
+    time_s: np.ndarray,
+    ice_saturation: np.ndarray,
+    online_fraction: np.ndarray,
+    lookup_fraction: np.ndarray,
+    ice_free: float = ICE_FREE_SATURATION,
+) -> float:
+    """Time of the largest positive lookup-minus-network diffusivity gap of an ice-free slice.
+
+    Only output times at which ``ice_saturation < ice_free`` are considered, so that
+    a gap caused by ice inside the slice itself is excluded. Returns ``nan`` when no
+    positive gap exists at such a time.
+    """
+    t = np.asarray(time_s, dtype=float)
+    is_ice_free = np.asarray(ice_saturation, dtype=float) < ice_free
+    gap = np.where(
+        is_ice_free,
+        np.asarray(lookup_fraction, dtype=float) - np.asarray(online_fraction, dtype=float),
+        -np.inf,
+    )
+    if not np.any(np.isfinite(gap)) or float(np.max(gap)) <= 0.0:
+        return float("nan")
+    return float(t[int(np.argmax(gap))])
+
+
+def cutoff_annotation(
+    time_s: np.ndarray, lookup_fraction: np.ndarray, temperature_c: np.ndarray
+) -> tuple[float, str]:
+    """Return ``(time_s, label)`` of the lookup-cutoff annotation from the run's own data."""
+    t_cut = lookup_cutoff_time_s(time_s, lookup_fraction)
+    if not np.isfinite(t_cut):
+        raise ValueError(
+            "The cell-local lookup never reaches the cutoff fraction within the run, "
+            "so the panel c cutoff annotation has no basis in the data."
+        )
+    temperature = float(np.interp(t_cut, time_s, temperature_c))
+    return t_cut, f"False offline\ncutoff at {temperature:.1f} °C"
+
+
+def shadowing_annotation(
+    time_s: np.ndarray,
+    ice_saturation: np.ndarray,
+    online_fraction: np.ndarray,
+    lookup_fraction: np.ndarray,
+) -> tuple[float, str, float]:
+    """Return ``(time_s, label, online_fraction)`` of the dead-cluster shadowing annotation."""
+    t_gap = shadowing_time_s(time_s, ice_saturation, online_fraction, lookup_fraction)
+    if not np.isfinite(t_gap):
+        raise ValueError(
+            "No output time shows a positive lookup-minus-network diffusivity gap of "
+            "an ice-free slice, so the panel c shadowing annotation has no basis in the data."
+        )
+    return (
+        t_gap,
+        "Dead-cluster\nshadowing\n"
+        + rf"($s_i \approx {float(np.interp(t_gap, time_s, ice_saturation)):.3f}$)",
+        float(np.interp(t_gap, time_s, online_fraction)),
+    )
 
 
 def main() -> None:
@@ -211,6 +327,7 @@ def main() -> None:
     ]
 
     results: dict[str, dict[str, object]] = {}
+    slice_audit: dict[str, dict[str, np.ndarray]] = {}
     csv_rows: list[dict[str, object]] = []
 
     print("2. Running strict-parity offline vs. online Picard pairs across 6 regimes...")
@@ -236,6 +353,27 @@ def main() -> None:
         ccl = list(res_on.slice_map.ccl_cell_indices)
         si_ccl = m_on.fields["s_i_all"][:, ccl]
         max_dsi = float(np.max(np.max(si_ccl, axis=1) - np.min(si_ccl, axis=1)))
+
+        # Panel c time series: in-step slice diffusivities against the cell-local lookup
+        lookup = bundle.tabulated["gas.effective_diffusivity_factor"]
+        d_on_rel = res_on.d_o2_rel_history[:, : len(ccl)] / np.maximum(
+            res_on.d_o2_rel_history[0, : len(ccl)], 1.0e-12
+        )
+        slice_audit[key] = {
+            "time_s": np.asarray(m_on.times_s, dtype=float),
+            "si_mem": si_ccl[:, 0],
+            "si_iface": si_ccl[:, -1],
+            "d_online_mem": d_on_rel[:, 0],
+            "d_offline_mem": np.asarray(
+                [float(lookup(float(v))) for v in si_ccl[:, 0]], dtype=float
+            ),
+            "d_online_iface": d_on_rel[:, -1],
+            "d_offline_iface": np.asarray(
+                [float(lookup(float(v))) for v in si_ccl[:, -1]], dtype=float
+            ),
+            "temp_iface_c": m_on.fields["T_all"][:, ccl[-1]] - 273.15,
+            "mean_temp_c": m_on.scalars["mean_temp_k"] - 273.15,
+        }
         dt_s = float(m_on.termination.time_s - res_off.termination.time_s)
         mode_flip = res_off.termination.status != m_on.termination.status
 
@@ -278,11 +416,27 @@ def main() -> None:
         protocol=step_med_high,
         solver_options=opts,
     )
+    for row in csv_rows:
+        if row["case"] == "step_010_030_z4":
+            row["t_uncoupled_s"] = round(float(res_unc_a.termination.time_s), 2)
+            row["status_uncoupled"] = res_unc_a.termination.status
 
-    with out_csv.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(csv_rows[0].keys()))
+    write_metrics_csv(out_csv, csv_rows)
+
+    out_audit = out_png.with_name(f"{out_png.stem}_slice_audit.csv")
+    audit_columns = [c for c in next(iter(slice_audit.values())) if c != "time_s"]
+    with out_audit.open("w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=["case", "time_s", *audit_columns])
         writer.writeheader()
-        writer.writerows(csv_rows)
+        for case_key, series in slice_audit.items():
+            for i, t_i in enumerate(series["time_s"]):
+                writer.writerow(
+                    {
+                        "case": case_key,
+                        "time_s": round(float(t_i), 4),
+                        **{c: float(series[c][i]) for c in audit_columns},
+                    }
+                )
 
     # ------------------------------------------------------------------
     # Render 2x2 Nature double-column figure
@@ -422,16 +576,20 @@ def main() -> None:
     # ------------------------------------------------------------------
     # Panel c: Mechanistic slice-level audit (Online 3D non-local vs Offline local)
     # ------------------------------------------------------------------
-    res_on_b_full = cb["res_on"]
-    ccl_idx = list(res_on_b_full.slice_map.ccl_cell_indices)
-    t_c = r_on_b.times_s
-    si_ccl = r_on_b.fields["s_i_all"][:, ccl_idx]
-    d_on_rel = res_on_b_full.d_o2_rel_history[:, : len(ccl_idx)] / np.maximum(
-        res_on_b_full.d_o2_rel_history[0, : len(ccl_idx)], 1.0e-12
+    series_b = slice_audit["thermal_m8c_z6"]
+    t_c = series_b["time_s"]
+    si_ccl = np.column_stack([series_b["si_mem"], series_b["si_iface"]])
+    d_on_rel = np.column_stack([series_b["d_online_mem"], series_b["d_online_iface"]])
+    d_off_mem = series_b["d_offline_mem"]
+    d_off_mpl = series_b["d_offline_iface"]
+    t_shadow, shadow_label, d_online_shadow = shadowing_annotation(
+        t_c, si_ccl[:, 0], d_on_rel[:, 0], d_off_mem
     )
-    tab_d = cb["bundle"].tabulated["gas.effective_diffusivity_factor"]
-    d_off_mem = np.asarray([float(tab_d(float(v))) for v in si_ccl[:, 0]], dtype=float)
-    d_off_mpl = np.asarray([float(tab_d(float(v))) for v in si_ccl[:, -1]], dtype=float)
+    t_cutoff, cutoff_label = cutoff_annotation(t_c, d_off_mpl, series_b["temp_iface_c"])
+    print(
+        f"Panel c audit: shadowing at t = {t_shadow:.1f} s ({shadow_label.splitlines()[-1]}), "
+        f"lookup cutoff at t = {t_cutoff:.1f} s ({cutoff_label.splitlines()[-1]})"
+    )
 
     ax_c.plot(
         t_c,
@@ -468,18 +626,18 @@ def main() -> None:
         label="MPL-side CL — offline local",
     )
     ax_c.annotate(
-        "Dead-cluster\nshadowing\n" + r"($s_i \approx 0.001$)",
-        xy=(35.0, float(np.interp(35.0, t_c, d_on_rel[:, 0]))),
-        xytext=(36.0, 0.85),
-        fontsize=5.0,
+        shadow_label,
+        xy=(t_shadow, d_online_shadow),
+        xytext=(max(t_shadow - 4.5, 31.0), 0.88),
+        fontsize=4.8,
         color=NATURE_PALETTE["blue_main"],
         ha="center",
         va="center",
         arrowprops={"arrowstyle": "->", "color": NATURE_PALETTE["blue_main"], "lw": 0.75},
     )
     ax_c.annotate(
-        "False offline\ncutoff at -1.6 °C",
-        xy=(55.5, 0.015),
+        cutoff_label,
+        xy=(t_cutoff, 0.015),
         xytext=(25.0, 0.13),
         fontsize=5.2,
         color=NATURE_PALETTE["vermilion"],
@@ -582,6 +740,7 @@ def main() -> None:
     plt.close(fig)
     print(f"Saved: {out_png}")
     print(f"Saved: {out_csv}")
+    print(f"Saved: {out_audit}")
 
 
 if __name__ == "__main__":

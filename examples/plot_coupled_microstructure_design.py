@@ -225,6 +225,8 @@ def main() -> None:
             solver_options=opts,
         )
         load_runs.append((i_val, lbl, col, r_b, r_p.macro_result))
+        # Dry relative diffusivity that the network passes to the CL cells (absolute calibration)
+        d_cl_dry = r_p.d_o2_rel_history[0, : len(r_p.slice_map.ccl_cell_indices)]
         csv_rows.append(
             {
                 "panel": "c_current_divergence",
@@ -232,6 +234,9 @@ def main() -> None:
                 "metric_1": round(float(r_b.termination.time_s), 2),
                 "metric_2": round(float(r_p.macro_result.termination.time_s), 2),
                 "note": "bruggeman_stop_s / online_picard_stop_s",
+                "cl_slice_d_rel_dry_min": round(float(np.min(d_cl_dry)), 4),
+                "cl_slice_d_rel_dry_max": round(float(np.max(d_cl_dry)), 4),
+                "picard_backoffs": r_p.n_picard_backoffs,
             }
         )
 
@@ -284,7 +289,19 @@ def main() -> None:
         status_mat.append(row_st)
 
     with out_csv.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=["panel", "case", "metric_1", "metric_2", "note"])
+        writer = csv.DictWriter(
+            f,
+            fieldnames=[
+                "panel",
+                "case",
+                "metric_1",
+                "metric_2",
+                "note",
+                "cl_slice_d_rel_dry_min",
+                "cl_slice_d_rel_dry_max",
+                "picard_backoffs",
+            ],
+        )
         writer.writeheader()
         writer.writerows(csv_rows)
 
@@ -337,7 +354,7 @@ def main() -> None:
             label=f"{lbl} ({m.termination.time_s:.1f} s)",
         )
     ax_b.set_xlim(0.0, 60.0)
-    ax_b.set_ylim(0.28, 0.58)
+    ax_b.set_ylim(0.28, 0.65)
     ax_b.set_xlabel("Time (s)")
     ax_b.set_ylabel("Cell voltage (V)")
     ax_b.set_title(
@@ -347,7 +364,7 @@ def main() -> None:
         pad=4.0,
     )
     ax_b.grid(True, linestyle=":", linewidth=0.45, color="#E2E4E8")
-    ax_b.legend(loc="lower left", fontsize=5.2, frameon=False, handlelength=1.7, labelspacing=0.25)
+    ax_b.legend(loc="upper left", fontsize=5.1, frameon=False, handlelength=1.7, labelspacing=0.22)
 
     # Panel c: Online PNM vs. Bruggeman across current densities
     for _i_val, lbl, col, r_b, r_p in load_runs:
@@ -369,7 +386,7 @@ def main() -> None:
             label=f"Online Picard {lbl}",
         )
     ax_c.set_xlim(0.0, 96.0)
-    ax_c.set_ylim(0.26, 0.72)
+    ax_c.set_ylim(0.26, 0.83)
     ax_c.set_xlabel("Time (s)")
     ax_c.set_ylabel("Cell voltage (V)")
     ax_c.set_title(
@@ -380,12 +397,13 @@ def main() -> None:
     )
     ax_c.grid(True, linestyle=":", linewidth=0.45, color="#E2E4E8")
     ax_c.legend(
-        loc="lower right",
-        ncol=1,
-        fontsize=5.2,
+        loc="upper right",
+        ncol=2,
+        fontsize=4.8,
         frameon=False,
-        handlelength=1.6,
-        labelspacing=0.24,
+        columnspacing=0.9,
+        handlelength=1.4,
+        labelspacing=0.22,
     )
 
     # Panel d: Cold-start operating regime heatmap
