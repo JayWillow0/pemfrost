@@ -619,3 +619,75 @@ def test_t_eval_s_numerical_failure_preserves_exact_accepted_state_and_budget() 
     # Final saved state must match termination time (not lag at last integer output knot)
     assert res_grid.times_s[-1] == pytest.approx(res_grid.termination.time_s, abs=1e-9)
     audit_conservation(res_grid, water_tol=1e-8, energy_tol=1e-8, charge_tol=1e-8, species_tol=1e-7)
+
+
+def test_init_rf_conductance_row_scaling_and_bypasses() -> None:
+    """Conductance-scaled algebraic init resists float64 ULP floor and never masks real failure."""
+    from dataclasses import replace
+
+    import numpy as np
+
+    from pemfrost.core import SolverConvergenceError
+    from pemfrost.diagnostics import audit_conservation
+    from pemfrost.macro import ConstantPower, LayerStack, MacroSolver, PiecewiseProfile
+
+    # Trigger case: refined CL grid where unscaled phi_s ULP floor exceeds 1e-8 A/m^2
+    fine_stack = LayerStack.huo2019_mea(n_cl=12, cl_grading_ratio=2.0)
+    m_fine = MacroModel(
+        "huo2019",
+        stack=fine_stack,
+        protocol=ConstantPower(650.0),
+        overrides={"macro.t_init": 263.15, "macro.t_ambient": 263.15},
+    )
+    s_fine = MacroSolver(m_fine)
+    x0_f = m_fine.initial_differential_state()
+    z0_f = s_fine.initialize_algebraic(x0_f)
+    ev_f = m_fine.evaluate_system(0.0, x0_f, z0_f)
+    assert float(np.max(np.abs(ev_f.alg / s_fine._alg_row_scales))) < 1e-8
+    assert abs(float(ev_f.voltage_v * ev_f.current_a_per_m2) - 650.0) < 1e-8
+
+    # Bypass 1: 100x higher electronic conductivity + fine CL (unscaled ULP floor ~1e-6 A/m^2)
+    high_sig_layers = tuple(
+        replace(layer, sigma_s=layer.sigma_s * 100.0 if layer.sigma_s > 0 else 0.0)
+        for layer in fine_stack.layers
+    )
+    m_hs = MacroModel(
+        "huo2019",
+        stack=LayerStack(high_sig_layers),
+        protocol=ConstantPower(650.0),
+        overrides={"macro.t_init": 263.15, "macro.t_ambient": 263.15},
+    )
+    s_hs = MacroSolver(m_hs)
+    x0_hs = m_hs.initial_differential_state()
+    z0_hs = s_hs.initialize_algebraic(x0_hs)
+    ev_hs = m_hs.evaluate_system(0.0, x0_hs, z0_hs)
+    assert float(np.max(np.abs(ev_hs.alg / s_hs._alg_row_scales))) < 1e-8
+    assert abs(float(ev_hs.voltage_v * ev_hs.current_a_per_m2) - 650.0) < 1e-8
+
+    # Bypass 2: physically infeasible power demand must still fail loudly (no masking)
+    m_infeasible = MacroModel(
+        "huo2019",
+        protocol=ConstantPower(5.0e5),
+        overrides={"macro.t_init": 263.15, "macro.t_ambient": 263.15},
+    )
+    with pytest.raises(SolverConvergenceError):
+        MacroSolver(m_infeasible).initialize_algebraic(m_infeasible.initial_differential_state())
+
+    # Bypass 3: power ramp starting at 0 W/m^2 with non-zero contact resistance
+    res_pr = solve_macro(
+        "huo2019",
+        t_end_s=5.0,
+        protocol=PiecewiseProfile((0.0, 2.0, 5.0), (0.0, 500.0, 500.0), mode="power"),
+        overrides={
+            "macro.t_init": 263.15,
+            "macro.t_ambient": 263.15,
+            "electrochem.contact_resistance": 1.0e-4,
+        },
+    )
+    assert res_pr.termination.classification == "physical"
+    audit_conservation(res_pr, water_tol=1e-9, energy_tol=1e-9, charge_tol=1e-9, species_tol=1e-7)
+
+    # Bypass 4: reinitialize_algebraic at t_s > 0 converges to exact algebraic root
+    z_re = s_fine.reinitialize_algebraic(x0_f, z0_f * 0.95, t_s=2.0)
+    assert float(np.max(np.abs(z_re[:-1] - z0_f[:-1]))) < 1e-12
+    assert abs(float(z_re[-1] - z0_f[-1])) / abs(float(z0_f[-1])) < 1e-12

@@ -149,7 +149,9 @@ class MacroSolver:
             if p_ext_sym is not None
             else [z_sym, x_sym, load_scale_sym, t_init_sym]
         )
-        alg_fn = ca.Function("alg_init", rf_inputs, [sys_init.alg])
+        alg_row_scales = self._compute_alg_row_scales()
+        self._alg_row_scales: np.ndarray = alg_row_scales
+        alg_fn = ca.Function("alg_init", rf_inputs, [sys_init.alg / ca.DM(alg_row_scales)])
         self._rootfinder = ca.rootfinder(
             "init_rf",
             "newton",
@@ -226,6 +228,56 @@ class MacroSolver:
                 ca.vertcat(*obs["eta_cell"]),
             ],
         )
+
+    def _compute_alg_row_scales(self) -> np.ndarray:
+        """Compute fixed positive physical conductance row scales for ``init_rf``.
+
+        High-conductivity electronic cells (``sigma_s / dx_m ~ 1e8 A/(m^2*V)``)
+        have an irreducible IEEE-754 float64 residual floor of
+        ``O(eps_mach * G_s * 1 V) ~ 2e-8 A/m^2`` on the unscaled current balance.
+        Dividing each row by ``max(G_row * 1e-6, 1.0)`` keeps ``D^-1 F_alg = 0``
+        mathematically equivalent to ``F_alg = 0``, keeps the scaled ULP floor
+        near ``2e-10 << abstol = 1e-8`` across CPU architectures and grid
+        refinements, and guarantees potential accuracy ``<= 1e-14 V``.
+        """
+        s = self.model.stack
+        reg = self.model.registry
+        scales: list[float] = []
+        for name, fs in reg.alg_fields.items():
+            if name == "phi_s":
+                for g in fs.cell_indices:
+                    gi = int(g)
+                    diag = 0.0
+                    if gi == 0:
+                        diag += 2.0 * float(s.sigma_s[gi]) / float(s.dx_m[gi])
+                    elif s.has_electronic[gi - 1]:
+                        diag += 1.0 / (
+                            0.5 * float(s.dx_m[gi - 1]) / float(s.sigma_s[gi - 1])
+                            + 0.5 * float(s.dx_m[gi]) / float(s.sigma_s[gi])
+                        )
+                    if gi < s.n_cells - 1 and s.has_electronic[gi + 1]:
+                        diag += 1.0 / (
+                            0.5 * float(s.dx_m[gi]) / float(s.sigma_s[gi])
+                            + 0.5 * float(s.dx_m[gi + 1]) / float(s.sigma_s[gi + 1])
+                        )
+                    scales.append(max(diag * 1.0e-6, 1.0))
+            elif name == "phi_m":
+                for g in fs.cell_indices:
+                    gi = int(g)
+                    scales.append(max((1.0 / float(s.dx_m[gi])) * 1.0e-6, 1.0))
+            elif name == "I_load":
+                if self.model.protocol.mode == "power":
+                    proto = self.model.protocol
+                    if hasattr(proto, "values"):
+                        p_ref = max(abs(float(v)) for v in proto.values)
+                    else:
+                        p_ref = abs(float(proto.evaluate(0.0)))
+                    scales.append(max(p_ref * 1.0e-6, 1.0))
+                else:
+                    scales.append(1.0)
+            else:
+                scales.extend([1.0] * fs.size)
+        return np.asarray(scales, dtype=float)
 
     def _validate_ext_params(self, ext_params: np.ndarray | None) -> np.ndarray | None:
         if self._n_ext == 0:
