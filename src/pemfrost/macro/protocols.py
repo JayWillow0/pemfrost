@@ -20,9 +20,11 @@ class OperatingProtocol:
     mode: ProtocolMode
 
     def evaluate(self, time_s: Any, state: dict[str, Any] | None = None) -> Any:
+        """Evaluate the load setpoint at ``time_s`` [s] in canonical SI units."""
         raise NotImplementedError
 
     def description(self) -> str:
+        """Return a human-readable summary string for this protocol."""
         return repr(self)
 
 
@@ -38,6 +40,7 @@ class ConstantCurrent(OperatingProtocol):
             raise ParameterError("current_density_a_per_m2 must be >= 0.")
 
     def evaluate(self, time_s: Any, state: dict[str, Any] | None = None) -> Any:
+        """Return the constant current density setpoint [A/m^2]."""
         return float(self.current_density_a_per_m2)
 
 
@@ -53,6 +56,7 @@ class ConstantVoltage(OperatingProtocol):
             raise ParameterError("voltage_v must be in (0, 1.5) V.")
 
     def evaluate(self, time_s: Any, state: dict[str, Any] | None = None) -> Any:
+        """Return the constant cell terminal voltage setpoint [V]."""
         return float(self.voltage_v)
 
 
@@ -68,6 +72,7 @@ class ConstantPower(OperatingProtocol):
             raise ParameterError("power_density_w_per_m2 must be > 0.")
 
     def evaluate(self, time_s: Any, state: dict[str, Any] | None = None) -> Any:
+        """Return the constant electrical power density setpoint [W/m^2]."""
         return float(self.power_density_w_per_m2)
 
 
@@ -86,6 +91,7 @@ class PiecewiseProfile(OperatingProtocol):
             raise ParameterError("PiecewiseProfile times_s must be strictly increasing.")
 
     def evaluate(self, time_s: Any, state: dict[str, Any] | None = None) -> Any:
+        """Evaluate the piecewise-linear load profile at ``time_s`` [s]."""
         # Piecewise linear interpolation compatible with both NumPy and CasADi
         expr: Any = float(self.values[-1])
         for i in range(len(self.times_s) - 2, -1, -1):
@@ -104,4 +110,5 @@ class CallableProtocol(OperatingProtocol):
     mode: ProtocolMode = "current"
 
     def evaluate(self, time_s: Any, state: dict[str, Any] | None = None) -> Any:
+        """Invoke the user-supplied callable protocol at ``time_s`` [s]."""
         return self.fn(time_s, state)

@@ -70,19 +70,23 @@ class PorousNetwork:
 
     @property
     def n_pores(self) -> int:
+        """Total number of pores in the network."""
         return int(self.pore_coords.shape[0])
 
     @property
     def n_throats(self) -> int:
+        """Total number of throats connecting pores in the network."""
         return int(self.throat_conns.shape[0])
 
     @property
     def bulk_volume_m3(self) -> float:
+        """Total geometric slab volume ``lx * ly * lz`` [m^3]."""
         lx, ly, lz = self.domain_size_m
         return float(lx * ly * lz)
 
     @property
     def total_pore_volume_m3(self) -> float:
+        """Sum of all individual pore void volumes [m^3]."""
         return float(np.sum(self.pore_volume))
 
     @property

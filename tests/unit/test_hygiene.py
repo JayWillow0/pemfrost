@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import subprocess
 import sys
@@ -108,3 +109,108 @@ def test_module_dependency_boundaries() -> None:
         text = py_file.read_text(encoding="utf-8")
         assert "pemfrost.macro" not in text, f"{py_file.name} must not import pemfrost.macro"
         assert "import casadi" not in text, f"{py_file.name} must not import casadi"
+
+
+_NUMPY_DOC_SECTIONS = {
+    "Parameters",
+    "Returns",
+    "Raises",
+    "Notes",
+    "References",
+    "Equation",
+    "Equations",
+    "Examples",
+    "Yields",
+    "Attributes",
+    "Sign convention",
+    "Validity Note",
+    "See Also",
+    "Warnings",
+}
+
+
+def _check_sphinx_napoleon_syntax(rel: Path, qualname: str, doc: str, lineno: int) -> list[str]:
+    """Check a docstring for common Sphinx/Napoleon/LaTeX escape or markup issues."""
+    issues: list[str] = []
+    for ctrl, escaped in (
+        ("\t", r"\t"),
+        ("\r", r"\r"),
+        ("\b", r"\b"),
+        ("\f", r"\f"),
+        ("\a", r"\a"),
+        ("\v", r"\v"),
+    ):
+        if ctrl in doc:
+            issues.append(
+                f"{rel}:{lineno} {qualname}: unescaped control character {escaped} in docstring"
+            )
+
+    lines = doc.splitlines()
+    for i, line in enumerate(lines):
+        if i > 0 and re.fullmatch(r"\s*-{3,}\s*", line):
+            prev = lines[i - 1].strip()
+            ul = line.strip()
+            if prev in _NUMPY_DOC_SECTIONS and len(ul) != len(prev):
+                issues.append(
+                    f"{rel}:{lineno} {qualname}: underline length {len(ul)} != header '{prev}' ({len(prev)})"
+                )
+        if line.count("``") % 2 != 0:
+            issues.append(f"{rel}:{lineno} {qualname}: unbalanced double-backticks in docstring")
+    return issues
+
+
+def test_public_docstring_coverage_and_sphinx_syntax() -> None:
+    """Every module, public class, public method, and public function must have a valid docstring."""
+    pkg_root = REPO_ROOT / "src" / "pemfrost"
+    missing: list[str] = []
+    syntax_issues: list[str] = []
+
+    for py_file in sorted(pkg_root.rglob("*.py")):
+        rel = py_file.relative_to(REPO_ROOT)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+
+        mod_doc = ast.get_docstring(tree, clean=False)
+        if not mod_doc:
+            missing.append(f"{rel}:1 <module>")
+        else:
+            syntax_issues.extend(_check_sphinx_napoleon_syntax(rel, "<module>", mod_doc, 1))
+
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name.startswith("_"):
+                    continue
+                doc = ast.get_docstring(node, clean=False)
+                if not doc:
+                    missing.append(f"{rel}:{node.lineno} {node.name}")
+                else:
+                    syntax_issues.extend(
+                        _check_sphinx_napoleon_syntax(rel, node.name, doc, node.lineno)
+                    )
+            elif isinstance(node, ast.ClassDef):
+                if node.name.startswith("_"):
+                    continue
+                cls_doc = ast.get_docstring(node, clean=False)
+                if not cls_doc:
+                    missing.append(f"{rel}:{node.lineno} {node.name}")
+                else:
+                    syntax_issues.extend(
+                        _check_sphinx_napoleon_syntax(rel, node.name, cls_doc, node.lineno)
+                    )
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if item.name.startswith("_"):
+                            continue
+                        m_doc = ast.get_docstring(item, clean=False)
+                        if not m_doc:
+                            missing.append(f"{rel}:{item.lineno} {node.name}.{item.name}")
+                        else:
+                            syntax_issues.extend(
+                                _check_sphinx_napoleon_syntax(
+                                    rel, f"{node.name}.{item.name}", m_doc, item.lineno
+                                )
+                            )
+
+    assert not missing, "Missing public docstrings:\n" + "\n".join(missing)
+    assert not syntax_issues, "Sphinx/Napoleon docstring syntax issues:\n" + "\n".join(
+        syntax_issues
+    )

@@ -105,21 +105,145 @@ def gas_diffusivity_fuller(
 
 @register_correlation("gas.diffusivity.h2", "power_law")
 def d_h2_power_law(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    r"""Power-law binary molecular diffusivity of H2 in anode gas [m^2/s].
+
+    Equation
+    --------
+    .. math::
+        D_{\mathrm{H_2}}(T, P) = D_0 \left(\frac{T}{T_{\mathrm{ref}}}\right)^{1.5}
+        \left(\frac{P_{\mathrm{ref}}}{P}\right)
+
+    with :math:`D_0 = 1.055 \times 10^{-4}\ \mathrm{m^2/s}`,
+    :math:`T_{\mathrm{ref}} = 353.15\ \mathrm{K}`, and
+    :math:`P_{\mathrm{ref}} = 101325\ \mathrm{Pa}`.
+
+    Parameters
+    ----------
+    temperature_k : float, ndarray, or CasADi expression
+        Gas temperature [K]. Valid in the ideal-gas PEMFC regime (220 K to 400 K).
+    pressure_pa : float, ndarray, or CasADi expression
+        Total gas pressure [Pa] (strictly positive; ideal-gas low-to-moderate pressure).
+    params : Any, optional
+        Unused parameter bundle (accepted for uniform correlation signature).
+
+    Returns
+    -------
+    float, ndarray, or CasADi expression
+        Binary H2 molecular diffusivity [m^2/s].
+
+    References
+    ----------
+    K. Jiao & X. Li, *Electrochim. Acta* 54 (2009) 6876–6891;
+    S. Huo, K. Jiao, J. W. Park, *Applied Energy* 233–234 (2019) 776–788.
+    """
     return gas_diffusivity_power_law("h2", temperature_k, pressure_pa)
 
 
 @register_correlation("gas.diffusivity.o2", "power_law")
 def d_o2_power_law(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    r"""Power-law binary molecular diffusivity of O2 in cathode gas [m^2/s].
+
+    Equation
+    --------
+    .. math::
+        D_{\mathrm{O_2}}(T, P) = D_0 \left(\frac{T}{T_{\mathrm{ref}}}\right)^{1.5}
+        \left(\frac{P_{\mathrm{ref}}}{P}\right)
+
+    with :math:`D_0 = 2.652 \times 10^{-5}\ \mathrm{m^2/s}`,
+    :math:`T_{\mathrm{ref}} = 353.15\ \mathrm{K}`, and
+    :math:`P_{\mathrm{ref}} = 101325\ \mathrm{Pa}`.
+
+    Parameters
+    ----------
+    temperature_k : float, ndarray, or CasADi expression
+        Gas temperature [K]. Valid in the ideal-gas PEMFC regime (220 K to 400 K).
+    pressure_pa : float, ndarray, or CasADi expression
+        Total gas pressure [Pa] (strictly positive; ideal-gas low-to-moderate pressure).
+    params : Any, optional
+        Unused parameter bundle (accepted for uniform correlation signature).
+
+    Returns
+    -------
+    float, ndarray, or CasADi expression
+        Binary O2 molecular diffusivity [m^2/s].
+
+    References
+    ----------
+    K. Jiao & X. Li, *Electrochim. Acta* 54 (2009) 6876–6891;
+    S. Huo, K. Jiao, J. W. Park, *Applied Energy* 233–234 (2019) 776–788.
+    """
     return gas_diffusivity_power_law("o2", temperature_k, pressure_pa)
 
 
 @register_correlation("gas.diffusivity.n2", "power_law")
 def d_n2_power_law(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    r"""Power-law binary molecular diffusivity of N2 in cathode gas [m^2/s].
+
+    Equation
+    --------
+    .. math::
+        D_{\mathrm{N_2}}(T, P) = D_0 \left(\frac{T}{T_{\mathrm{ref}}}\right)^{1.5}
+        \left(\frac{P_{\mathrm{ref}}}{P}\right)
+
+    with :math:`D_0 = 2.652 \times 10^{-5}\ \mathrm{m^2/s}`,
+    :math:`T_{\mathrm{ref}} = 353.15\ \mathrm{K}`, and
+    :math:`P_{\mathrm{ref}} = 101325\ \mathrm{Pa}`.
+
+    Parameters
+    ----------
+    temperature_k : float, ndarray, or CasADi expression
+        Gas temperature [K]. Valid in the ideal-gas PEMFC regime (220 K to 400 K).
+    pressure_pa : float, ndarray, or CasADi expression
+        Total gas pressure [Pa] (strictly positive; ideal-gas low-to-moderate pressure).
+    params : Any, optional
+        Unused parameter bundle (accepted for uniform correlation signature).
+
+    Returns
+    -------
+    float, ndarray, or CasADi expression
+        Binary N2 molecular diffusivity [m^2/s].
+
+    References
+    ----------
+    K. Jiao & X. Li, *Electrochim. Acta* 54 (2009) 6876–6891;
+    S. Huo, K. Jiao, J. W. Park, *Applied Energy* 233–234 (2019) 776–788.
+    """
     return gas_diffusivity_power_law("n2", temperature_k, pressure_pa)
 
 
 @register_correlation("gas.diffusivity.vapor", "power_law")
 def d_vapor_power_law(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    r"""Power-law binary molecular diffusivity of water vapor in cathode gas [m^2/s].
+
+    Equation
+    --------
+    .. math::
+        D_{\mathrm{H_2O}}(T, P) = D_0 \left(\frac{T}{T_{\mathrm{ref}}}\right)^{1.5}
+        \left(\frac{P_{\mathrm{ref}}}{P}\right)
+
+    with :math:`D_0 = 2.982 \times 10^{-5}\ \mathrm{m^2/s}`,
+    :math:`T_{\mathrm{ref}} = 353.15\ \mathrm{K}`, and
+    :math:`P_{\mathrm{ref}} = 101325\ \mathrm{Pa}`.
+
+    Parameters
+    ----------
+    temperature_k : float, ndarray, or CasADi expression
+        Gas temperature [K]. Valid in the ideal-gas PEMFC regime (220 K to 400 K).
+    pressure_pa : float, ndarray, or CasADi expression
+        Total gas pressure [Pa] (strictly positive; ideal-gas low-to-moderate pressure).
+    params : Any, optional
+        Unused parameter bundle (accepted for uniform correlation signature).
+
+    Returns
+    -------
+    float, ndarray, or CasADi expression
+        Binary cathode water-vapor molecular diffusivity [m^2/s].
+
+    References
+    ----------
+    K. Jiao & X. Li, *Electrochim. Acta* 54 (2009) 6876–6891;
+    S. Huo, K. Jiao, J. W. Park, *Applied Energy* 233–234 (2019) 776–788.
+    """
     return gas_diffusivity_power_law("vapor", temperature_k, pressure_pa)
 
 
@@ -189,26 +313,181 @@ def d_vapor_anode_power_law_huo2019(
 
 @register_correlation("gas.diffusivity.h2", "fuller")
 def d_h2_fuller(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    r"""Fuller–Schettler–Giddings binary diffusivity of H2 in H2–H2O anode gas [m^2/s].
+
+    Equation
+    --------
+    .. math::
+        D_{\mathrm{H_2\text{-}H_2O}}(T, P) =
+        \frac{1.013 \times 10^{-2}\, T^{1.75} \sqrt{1/M_{\mathrm{H_2}} + 1/M_{\mathrm{H_2O}}}}
+        {P \left((\Sigma v)_{\mathrm{H_2}}^{1/3} + (\Sigma v)_{\mathrm{H_2O}}^{1/3}\right)^2}
+
+    using atomic diffusion volumes :math:`(\Sigma v)_{\mathrm{H_2}} = 7.07\ \mathrm{cm^3/mol}`
+    and :math:`(\Sigma v)_{\mathrm{H_2O}} = 12.7\ \mathrm{cm^3/mol}`, with molar masses
+    in g/mol and pressure in Pa.
+
+    Parameters
+    ----------
+    temperature_k : float, ndarray, or CasADi expression
+        Gas temperature [K]. Valid in the low-to-moderate pressure gas regime (200 K to 1000 K).
+    pressure_pa : float, ndarray, or CasADi expression
+        Total gas pressure [Pa] (strictly positive).
+    params : Any, optional
+        Unused parameter bundle (accepted for uniform correlation signature).
+
+    Returns
+    -------
+    float, ndarray, or CasADi expression
+        Binary H2–H2O molecular diffusivity [m^2/s].
+
+    References
+    ----------
+    E. N. Fuller, P. D. Schettler, J. C. Giddings, *Ind. Eng. Chem.* 58 (1966) 18–27.
+    """
     return gas_diffusivity_fuller("h2", "vapor", temperature_k, pressure_pa)
 
 
 @register_correlation("gas.diffusivity.o2", "fuller")
 def d_o2_fuller(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    r"""Fuller–Schettler–Giddings binary diffusivity of O2 in O2–N2 cathode gas [m^2/s].
+
+    Equation
+    --------
+    .. math::
+        D_{\mathrm{O_2\text{-}N_2}}(T, P) =
+        \frac{1.013 \times 10^{-2}\, T^{1.75} \sqrt{1/M_{\mathrm{O_2}} + 1/M_{\mathrm{N_2}}}}
+        {P \left((\Sigma v)_{\mathrm{O_2}}^{1/3} + (\Sigma v)_{\mathrm{N_2}}^{1/3}\right)^2}
+
+    using atomic diffusion volumes :math:`(\Sigma v)_{\mathrm{O_2}} = 16.6\ \mathrm{cm^3/mol}`
+    and :math:`(\Sigma v)_{\mathrm{N_2}} = 17.9\ \mathrm{cm^3/mol}`, with molar masses
+    in g/mol and pressure in Pa.
+
+    Parameters
+    ----------
+    temperature_k : float, ndarray, or CasADi expression
+        Gas temperature [K]. Valid in the low-to-moderate pressure gas regime (200 K to 1000 K).
+    pressure_pa : float, ndarray, or CasADi expression
+        Total gas pressure [Pa] (strictly positive).
+    params : Any, optional
+        Unused parameter bundle (accepted for uniform correlation signature).
+
+    Returns
+    -------
+    float, ndarray, or CasADi expression
+        Binary O2–N2 molecular diffusivity [m^2/s].
+
+    References
+    ----------
+    E. N. Fuller, P. D. Schettler, J. C. Giddings, *Ind. Eng. Chem.* 58 (1966) 18–27.
+    """
     return gas_diffusivity_fuller("o2", "n2", temperature_k, pressure_pa)
 
 
 @register_correlation("gas.diffusivity.n2", "fuller")
 def d_n2_fuller(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    r"""Fuller–Schettler–Giddings binary diffusivity of N2 in N2–O2 cathode gas [m^2/s].
+
+    Equation
+    --------
+    .. math::
+        D_{\mathrm{N_2\text{-}O_2}}(T, P) =
+        \frac{1.013 \times 10^{-2}\, T^{1.75} \sqrt{1/M_{\mathrm{N_2}} + 1/M_{\mathrm{O_2}}}}
+        {P \left((\Sigma v)_{\mathrm{N_2}}^{1/3} + (\Sigma v)_{\mathrm{O_2}}^{1/3}\right)^2}
+
+    using atomic diffusion volumes :math:`(\Sigma v)_{\mathrm{N_2}} = 17.9\ \mathrm{cm^3/mol}`
+    and :math:`(\Sigma v)_{\mathrm{O_2}} = 16.6\ \mathrm{cm^3/mol}`, with molar masses
+    in g/mol and pressure in Pa.
+
+    Parameters
+    ----------
+    temperature_k : float, ndarray, or CasADi expression
+        Gas temperature [K]. Valid in the low-to-moderate pressure gas regime (200 K to 1000 K).
+    pressure_pa : float, ndarray, or CasADi expression
+        Total gas pressure [Pa] (strictly positive).
+    params : Any, optional
+        Unused parameter bundle (accepted for uniform correlation signature).
+
+    Returns
+    -------
+    float, ndarray, or CasADi expression
+        Binary N2–O2 molecular diffusivity [m^2/s].
+
+    References
+    ----------
+    E. N. Fuller, P. D. Schettler, J. C. Giddings, *Ind. Eng. Chem.* 58 (1966) 18–27.
+    """
     return gas_diffusivity_fuller("n2", "o2", temperature_k, pressure_pa)
 
 
 @register_correlation("gas.diffusivity.vapor", "fuller")
 def d_vapor_fuller(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    r"""Fuller–Schettler–Giddings binary diffusivity of water vapor in H2O–N2 cathode gas [m^2/s].
+
+    Equation
+    --------
+    .. math::
+        D_{\mathrm{H_2O\text{-}N_2}}(T, P) =
+        \frac{1.013 \times 10^{-2}\, T^{1.75} \sqrt{1/M_{\mathrm{H_2O}} + 1/M_{\mathrm{N_2}}}}
+        {P \left((\Sigma v)_{\mathrm{H_2O}}^{1/3} + (\Sigma v)_{\mathrm{N_2}}^{1/3}\right)^2}
+
+    using atomic diffusion volumes :math:`(\Sigma v)_{\mathrm{H_2O}} = 12.7\ \mathrm{cm^3/mol}`
+    and :math:`(\Sigma v)_{\mathrm{N_2}} = 17.9\ \mathrm{cm^3/mol}`, with molar masses
+    in g/mol and pressure in Pa.
+
+    Parameters
+    ----------
+    temperature_k : float, ndarray, or CasADi expression
+        Gas temperature [K]. Valid in the low-to-moderate pressure gas regime (200 K to 1000 K).
+    pressure_pa : float, ndarray, or CasADi expression
+        Total gas pressure [Pa] (strictly positive).
+    params : Any, optional
+        Unused parameter bundle (accepted for uniform correlation signature).
+
+    Returns
+    -------
+    float, ndarray, or CasADi expression
+        Binary H2O–N2 molecular diffusivity [m^2/s].
+
+    References
+    ----------
+    E. N. Fuller, P. D. Schettler, J. C. Giddings, *Ind. Eng. Chem.* 58 (1966) 18–27.
+    """
     return gas_diffusivity_fuller("vapor", "n2", temperature_k, pressure_pa)
 
 
 @register_correlation("gas.diffusivity.vapor_anode", "fuller")
 def d_vapor_anode_fuller(temperature_k: Any, pressure_pa: Any, params: Any = None) -> Any:
+    r"""Fuller–Schettler–Giddings binary diffusivity of water vapor in H2O–H2 anode gas [m^2/s].
+
+    Equation
+    --------
+    .. math::
+        D_{\mathrm{H_2O\text{-}H_2}}(T, P) =
+        \frac{1.013 \times 10^{-2}\, T^{1.75} \sqrt{1/M_{\mathrm{H_2O}} + 1/M_{\mathrm{H_2}}}}
+        {P \left((\Sigma v)_{\mathrm{H_2O}}^{1/3} + (\Sigma v)_{\mathrm{H_2}}^{1/3}\right)^2}
+
+    using atomic diffusion volumes :math:`(\Sigma v)_{\mathrm{H_2O}} = 12.7\ \mathrm{cm^3/mol}`
+    and :math:`(\Sigma v)_{\mathrm{H_2}} = 7.07\ \mathrm{cm^3/mol}`, with molar masses
+    in g/mol and pressure in Pa.
+
+    Parameters
+    ----------
+    temperature_k : float, ndarray, or CasADi expression
+        Gas temperature [K]. Valid in the low-to-moderate pressure gas regime (200 K to 1000 K).
+    pressure_pa : float, ndarray, or CasADi expression
+        Total gas pressure [Pa] (strictly positive).
+    params : Any, optional
+        Unused parameter bundle (accepted for uniform correlation signature).
+
+    Returns
+    -------
+    float, ndarray, or CasADi expression
+        Binary H2O–H2 molecular diffusivity [m^2/s].
+
+    References
+    ----------
+    E. N. Fuller, P. D. Schettler, J. C. Giddings, *Ind. Eng. Chem.* 58 (1966) 18–27.
+    """
     return gas_diffusivity_fuller("vapor", "h2", temperature_k, pressure_pa)
 
 

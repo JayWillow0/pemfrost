@@ -23,10 +23,12 @@ class FieldSlice:
 
     @property
     def size(self) -> int:
+        """Number of scalar entries in this state slice."""
         return self.stop - self.start
 
     @property
     def slc(self) -> slice:
+        """Python ``slice`` indexing this field in the packed state vector."""
         return slice(self.start, self.stop)
 
 
@@ -95,29 +97,36 @@ class StateRegistry:
 
     @property
     def diff_fields(self) -> dict[str, FieldSlice]:
+        """Mapping of differential field names to their :class:`FieldSlice` descriptors."""
         return self._diff
 
     @property
     def alg_fields(self) -> dict[str, FieldSlice]:
+        """Mapping of algebraic field names to their :class:`FieldSlice` descriptors."""
         return self._alg
 
     def local_index(self, field_name: str, global_cell: int) -> int:
+        """Return the local offset within ``field_name`` corresponding to ``global_cell``."""
         return self._cell_to_local[field_name][global_cell]
 
     def atol_x(self) -> np.ndarray:
+        """Return the per-entry differential absolute-tolerance vector."""
         vec = np.zeros(self.nx, dtype=float)
         for fs in self._diff.values():
             vec[fs.slc] = fs.atol
         return vec
 
     def atol_z(self) -> np.ndarray:
+        """Return the per-entry algebraic absolute-tolerance vector."""
         vec = np.zeros(self.nz, dtype=float)
         for fs in self._alg.values():
             vec[fs.slc] = fs.atol
         return vec
 
     def unpack_x(self, x: np.ndarray) -> dict[str, np.ndarray]:
+        """Unpack a flat differential vector ``x`` into named per-field array views."""
         return {name: x[fs.slc] for name, fs in self._diff.items()}
 
     def unpack_z(self, z: np.ndarray) -> dict[str, np.ndarray]:
+        """Unpack a flat algebraic vector ``z`` into named per-field array views."""
         return {name: z[fs.slc] for name, fs in self._alg.items()}

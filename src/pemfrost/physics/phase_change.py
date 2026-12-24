@@ -496,9 +496,11 @@ class PhaseChangeGraph:
 
     @property
     def edges(self) -> tuple[PhaseChangeEdge, ...]:
+        """Tuple of directed phase-change edges in this graph."""
         return tuple(self._edges)
 
     def phases(self) -> tuple[str, ...]:
+        """Return ordered tuple of all water phase keys represented in this graph."""
         seen: list[str] = list(ALL_WATER_PHASES)
         for e in self._edges:
             if e.donor not in seen:

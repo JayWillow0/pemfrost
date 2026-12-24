@@ -37,6 +37,7 @@ class FreezingResult:
 
     @property
     def total_ice_saturation(self) -> float:
+        """Mean pore-level ice saturation across all pores in the network."""
         return float(np.mean(self.s_i_pore))
 
 

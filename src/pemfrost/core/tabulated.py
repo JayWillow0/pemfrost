@@ -161,6 +161,7 @@ class Tabulated1D:
         return bool(np.all(diffs <= 1e-15))
 
     def content_hash(self) -> str:
+        """Return a deterministic 16-character SHA-256 digest of the 1D table."""
         h = hashlib.sha256()
         h.update(self.interp.encode("utf-8"))
         h.update(self.extrapolate.encode("utf-8"))
@@ -230,6 +231,7 @@ class Tabulated2D:
         return self._ca_interp(ca.vertcat(xq, yq))
 
     def content_hash(self) -> str:
+        """Return a deterministic 16-character SHA-256 digest of the 2D table."""
         h = hashlib.sha256()
         h.update(self.interp.encode("utf-8"))
         h.update(self.x.tobytes())

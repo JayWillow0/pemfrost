@@ -64,6 +64,7 @@ class RunManifest:
         calibration_status: str = "direct_prediction",
         output_hashes: dict[str, str] | None = None,
     ) -> RunManifest:
+        """Construct a :class:`RunManifest` populated with runtime environment versions."""
         deps = {
             pkg: _pkg_version(pkg)
             for pkg in ("numpy", "scipy", "casadi", "networkx", "matplotlib", "pyvista")
@@ -84,6 +85,7 @@ class RunManifest:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize the run manifest to a plain dictionary."""
         return {
             "pemfrost_version": self.pemfrost_version,
             "model_protocol": self.model_protocol,
@@ -100,6 +102,7 @@ class RunManifest:
         }
 
     def to_json(self, indent: int = 2) -> str:
+        """Serialize the run manifest to a deterministic pretty-printed JSON string."""
         return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
 
 

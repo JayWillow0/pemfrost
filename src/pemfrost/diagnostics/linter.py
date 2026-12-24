@@ -33,18 +33,22 @@ class LintReport:
 
     @property
     def errors(self) -> tuple[LintFinding, ...]:
+        """Tuple of error-level findings."""
         return tuple(f for f in self.findings if f.level == "error")
 
     @property
     def warnings(self) -> tuple[LintFinding, ...]:
+        """Tuple of warning-level findings."""
         return tuple(f for f in self.findings if f.level == "warning")
 
     @property
     def ok(self) -> bool:
+        """Whether the report contains zero error-level findings."""
         return len(self.errors) == 0
 
     @property
     def is_smooth(self) -> bool:
+        """Whether all probed closures passed continuity checks without jump findings."""
         return not any(f.check == "smoothness" for f in self.findings)
 
 

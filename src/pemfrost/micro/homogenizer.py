@@ -124,6 +124,7 @@ class ModeASweepResult:
         }
 
     def to_json(self, indent: int = 2) -> str:
+        """Serialize the quasi-static sweep result and manifest to a JSON string."""
         return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
 
 

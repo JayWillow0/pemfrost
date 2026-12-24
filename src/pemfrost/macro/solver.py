@@ -59,6 +59,7 @@ class SolverOptions:
     dt_min_s: float = 1.0e-5
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize solver options to a JSON-safe dictionary for manifests."""
         return {
             "reltol": self.reltol,
             "abstol": self.abstol,
@@ -87,6 +88,7 @@ class ExternalCellFieldSpec:
 
     @property
     def n_params(self) -> int:
+        """Total number of flat scalar external cell-field parameters."""
         return sum(len(idxs) for _, idxs in self.fields)
 
 

@@ -115,6 +115,7 @@ class OnlineCouplingConfig:
             raise ParameterError("d_rel_floor and ecsa_floor must be strictly positive.")
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize coupling configuration options to a plain JSON-safe dictionary."""
         return {
             "coupling_mode": self.coupling_mode,
             "dt_step_s": self.dt_step_s,
@@ -156,10 +157,12 @@ class SpatialSliceMap:
 
     @property
     def n_slices(self) -> int:
+        """Total number of coupled through-plane macro-micro slices."""
         return len(self.coupled_cell_indices)
 
     @property
     def n_ccl_slices(self) -> int:
+        """Number of coupled slices belonging to the cathode catalyst layer."""
         return len(self.ccl_cell_indices)
 
 

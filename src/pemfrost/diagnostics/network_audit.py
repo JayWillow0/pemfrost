@@ -28,6 +28,7 @@ class NetworkAuditReport:
 
     @property
     def ok(self) -> bool:
+        """Whether the network passed all audit checks with zero errors."""
         return not any(f.level == "error" for f in self.findings)
 
 
