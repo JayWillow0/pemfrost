@@ -1,5 +1,7 @@
 # pemfrost
 
+**Website & Documentation**: [jaywillow0.github.io/pemfrost-site](https://jaywillow0.github.io/pemfrost-site/) (guides, case gallery, and API reference)
+
 Open-source, extensible Python framework for simulating the sub-zero **cold start**
 of proton exchange membrane fuel cells (PEMFCs). It couples two independent scales
 that share one set of physical closures, so every constitutive law stays
