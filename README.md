@@ -1,6 +1,11 @@
 # pemfrost
 
-**Website & Documentation**: [jaywillow0.github.io/pemfrost-site](https://jaywillow0.github.io/pemfrost-site/) (guides, case gallery, and API reference)
+[![CI](https://github.com/JayWillow0/pemfrost/actions/workflows/ci.yml/badge.svg)](https://github.com/JayWillow0/pemfrost/actions/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Website & Docs](https://img.shields.io/badge/docs-pemfrost--site-0b7285.svg)](https://jaywillow0.github.io/pemfrost-site/)
+
+**Website & Documentation**: [jaywillow0.github.io/pemfrost-site](https://jaywillow0.github.io/pemfrost-site/) — bilingual guides, case gallery, and [API reference](https://jaywillow0.github.io/pemfrost-site/api/).
 
 Open-source, extensible Python framework for simulating the sub-zero **cold start**
 of proton exchange membrane fuel cells (PEMFCs). It couples two independent scales
@@ -65,9 +70,8 @@ git clone https://github.com/JayWillow0/pemfrost.git
 cd pemfrost
 ```
 
-You can also clone over SSH (`git@github.com:JayWillow0/pemfrost.git`). If
-access is restricted, an HTTPS clone requires GitHub credentials (a credential
-helper or personal access token). There are no submodules or Git LFS files.
+You can also clone over SSH (`git@github.com:JayWillow0/pemfrost.git`). There
+are no submodules or Git LFS files.
 
 ## Prerequisites
 
@@ -207,7 +211,7 @@ Each script in `examples/` is runnable from the clone root:
 | `quickstart_solver_and_results.py` | `ConstantCurrent` / `PiecewiseProfile`, `SolverOptions`, `EventSpec`, field extraction, and `format_budget_table` conservation audit | — (console) | ≈ 2 s |
 | `macro_cold_start_ablation.py` | Lints five presets, then runs one cold start, the 7-case mechanism ablation suite and a grid-convergence study | — (console) | ≈ 16 s |
 | `bridge_micro_to_macro.py` | Offline bridge end to end: homogenize, save and reload the JSON table, export closures, compare baseline and bridged runs | `bridge/cl_mpl_effective_props.json` | ≈ 4 s |
-| `online_coupled_cold_start.py` | Uncoupled, offline-bridged, online explicit and online Picard cold starts | `viz/07_online_coupled_comparison.png`, `viz/08_online_coupled_micro_evolution.png`, metrics CSV, VTP | ≈ 20 s |
+| `online_coupled_cold_start.py` | Uncoupled, offline-bridged, online explicit and online Picard cold starts | `viz/07_online_coupled_comparison.png`, `viz/08_online_coupled_micro_evolution.png`, metrics & audit CSVs, VTP | ≈ 20 s |
 | `plot_macro_tajiri_comparison.py` | Voltage trajectories against the digitized Huo (2019) and Tajiri (2007) curves, with an RMSE table | `viz/06_macro_huo_tajiri_comparison.png`, metrics CSV | ≈ 21 s |
 | `render_micro_pyvista.py` | Quasi-static CL+MPL sweep rendered as 3D tubes | `viz/01_cl_mpl_cross_section_evolution.png`, `viz/02_cl_mpl_3d_tubes.png`, `viz/03_mode_a_mechanistic_curves.png`, `viz/cl_mpl_s016.vtp` | ≈ 5 s |
 | `render_micro_dynamic.py` | Transient dynamic pore-network cold start and its evolution figure | `viz/04_dynamic_cl_mpl_evolution.png`, `viz/05_dynamic_mechanistic_curves.png`, `viz/cl_mpl_dynamic_final.vtp` | ≈ 4 s |
@@ -216,7 +220,7 @@ Each script in `examples/` is runnable from the clone root:
 | `plot_macro_physics_ablation.py` | Effect of the nucleation, gas-transport, product-water and thermal closures | `viz/11_macro_physics_ablation.png`, metrics CSV | sweep |
 | `plot_coupled_microstructure_design.py` | Coordination-number, porosity, topology and load maps from online coupling | `viz/10_coupled_microstructure_design.png`, metrics CSV | sweep |
 | `plot_coupling_convergence.py` | Coupling time-step convergence and cost-accuracy trade-off | `viz/12_coupling_convergence.png`, metrics CSV | sweep |
-| `plot_offline_vs_online_divergence.py` | Where an offline lookup table departs from online coupling | `viz/13_offline_vs_online_divergence.png`, metrics CSV | sweep |
+| `plot_offline_vs_online_divergence.py` | Where an offline lookup table departs from online coupling | `viz/13_offline_vs_online_divergence.png`, metrics & slice-audit CSVs | sweep |
 
 \* Wall time measured once on an Apple Silicon machine; treat it as an order of
 magnitude. Scripts marked *sweep* run many simulations and take longer.
@@ -326,6 +330,13 @@ conventions when contributing:
 Open pull requests from a feature branch against `main`. Use Conventional Commit
 prefixes (`feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `build`, `ci`,
 `chore`) and keep one concern per commit.
+
+## Citation
+
+If you use `pemfrost` in academic work, please cite it using GitHub's **Cite this
+repository** button or the metadata in [CITATION.cff](CITATION.cff). Literature
+sources for all implemented physical correlations are collected in
+[docs/references.bib](docs/references.bib).
 
 ## License
 
