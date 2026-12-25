@@ -38,10 +38,11 @@ described below.
   are audited in micro runs.
 - **No silent clipping or fallback**: typed exceptions, and every termination is
   classified as `physical`, `domain_guard` or `numerical`.
-- **Direct prediction vs calibration**: literature presets retain published
-  physical and geometric parameters while explicitly documenting any 1D boundary
-  assumptions and paper errata in preset metadata; calibrated presets are
-  separate, named, and record their fitted degrees of freedom.
+- **Direct prediction vs calibration**: literature presets adopt published
+  physical and geometric parameters while explicitly documenting 1D boundary
+  assumptions and any unreported or adjusted parameter values in preset
+  metadata; calibrated presets are kept separate and record their fitted
+  degrees of freedom.
 - **Reproducible runs**: every result carries a `RunManifest` with the model
   protocol id, the resolved parameters and their sources, configuration and source
   hashes, and dependency versions.
@@ -299,10 +300,14 @@ data.
 
 - The macro model is 1D through-plane. There are no 2D/3D macroscale models,
   channel CFD, or stack and system models.
-- Direct-prediction presets retain published physical/geometric parameters
-  (with 1D boundary assumptions and documented paper errata listed in preset
-  metadata) and do not reproduce the reference voltage curves exactly.
-  `examples/plot_macro_tajiri_comparison.py` prints the current RMSE table.
+- Direct-prediction presets follow published physical and geometric parameters
+  as closely as possible, but exact agreement with literature voltage curves
+  is not expected because some sub-model parameters (such as sub-zero ORR
+  kinetic constants), 1D channel boundary treatments, and closure details cannot
+  be matched identically across independent implementations. These parameter
+  assumptions are documented in preset metadata, and
+  `examples/plot_macro_tajiri_comparison.py` reports the comparison table
+  alongside the calibrated preset.
 - A single run does not prove spatial convergence: `res.convergence` is
   `not_established_by_single_run`. Use `run_grid_convergence_study()`.
 - Results from different model protocols (`res.manifest.model_protocol`) must not
