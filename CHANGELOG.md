@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-27
+
+### Added
+
+- **Per-slice localized parity mode (`pemfrost.bridge.online_coupler`)**:
+  - Added `localize_cl_slices: bool = False` to `OnlineCouplingConfig` to
+    evaluate each cathode CL slice on a replicated uniform CL saturation state
+    while retaining identical dry baselines, Pt weights, and online MPL
+    feedback, enabling exact uniform-state parity checks and pure isolation of
+    nonlocal through-plane shadowing.
+- **Mesh and scoped-closure manifest fingerprinting (`pemfrost.macro`)**:
+  - Added `LayerStack.geometry_hash()` and recorded `stack_n_cells`,
+    `stack_geometry_hash`, and `cathode_cl_mpl_closures` digests inside
+    `RunManifest.closures` and `RunManifest.config_hash`.
+- **Step-backoff and refinement-retry telemetry (`pemfrost.bridge.online_coupler`)**:
+  - Added `n_step_backoffs` (covering both `explicit_event` and `picard_tight`)
+    and `n_failed_refinement_updates` to `OnlineCoupledResult`.
+
+### Fixed
+
+- **Post-sync event detection in explicit online coupling (`pemfrost.bridge.online_coupler`)**:
+  - Re-evaluated terminal event indicators after post-step microscale feedback
+    updates and algebraic re-initialization in `explicit_event` mode so voltage
+    cutoffs triggered across the algebraic sync step are captured immediately
+    instead of being missed.
+- **Non-finite event indicator guard (`pemfrost.macro.solver`, `pemfrost.bridge.online_coupler`)**:
+  - Validated finiteness of every evaluated event indicator during stepping and
+    event refinement so `NaN`/`Inf` indicators raise `SolverConvergenceError`
+    rather than allowing later events to win silently.
+- **Exact micro-evaluation telemetry accounting (`pemfrost.bridge.online_coupler`)**:
+  - Counted all `evaluate_micro_feedback` invocations during `run()` directly at
+    entry (excluding post-run snapshot captures), ensuring failed coupled
+    event-refinement retries are included in `n_micro_updates`.
+- **Strict disjoint pore-slice mapping (`pemfrost.bridge.online_coupler`)**:
+  - Replaced silent nearest-pore borrowing for empty fine-grid slices in
+    `build_spatial_slice_map` with an explicit `ParameterError`, guaranteeing
+    disjoint pore ownership and exact global projection mass auditing.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added
