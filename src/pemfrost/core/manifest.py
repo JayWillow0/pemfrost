@@ -8,6 +8,8 @@ import json
 import platform
 import sys
 from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
@@ -34,6 +36,20 @@ def array_sha256(arr: np.ndarray) -> str:
     return h.hexdigest()
 
 
+@lru_cache(maxsize=1)
+def compute_source_hash() -> str:
+    """Compute a deterministic SHA-256 digest over all installed ``pemfrost`` Python sources."""
+    pkg_root = Path(__file__).resolve().parents[1]
+    h = hashlib.sha256()
+    for py_path in sorted(pkg_root.rglob("*.py")):
+        rel_posix = py_path.relative_to(pkg_root).as_posix()
+        h.update(rel_posix.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(py_path.read_bytes())
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
 @dataclass(frozen=True)
 class RunManifest:
     """Full provenance record attached to every pemfrost simulation result."""
@@ -47,6 +63,7 @@ class RunManifest:
     closures: dict[str, Any]
     solver_options: dict[str, Any]
     config_hash: str
+    source_hash: str = ""
     seed: int | None = None
     calibration_status: str = "direct_prediction"
     output_hashes: dict[str, str] = field(default_factory=dict)
@@ -60,6 +77,7 @@ class RunManifest:
         closures: dict[str, Any],
         solver_options: dict[str, Any],
         config_hash: str,
+        source_hash: str | None = None,
         seed: int | None = None,
         calibration_status: str = "direct_prediction",
         output_hashes: dict[str, str] | None = None,
@@ -79,6 +97,7 @@ class RunManifest:
             closures=closures,
             solver_options=solver_options,
             config_hash=config_hash,
+            source_hash=compute_source_hash() if source_hash is None else source_hash,
             seed=seed,
             calibration_status=calibration_status,
             output_hashes=dict(output_hashes or {}),
@@ -96,6 +115,7 @@ class RunManifest:
             "closures": self.closures,
             "solver_options": self.solver_options,
             "config_hash": self.config_hash,
+            "source_hash": self.source_hash,
             "seed": self.seed,
             "calibration_status": self.calibration_status,
             "output_hashes": dict(self.output_hashes),
