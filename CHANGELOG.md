@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+### Added
+
+- **Provenance and cross-scale parity controls**:
+  - Added deterministic package `source_hash` (SHA-256 over package modules) to
+    `RunManifest`.
+  - Added optional `d_mol_o2_fn` injection across `pemfrost.micro.transport`,
+    `run_mode_a_sweep`, and `OnlineMacroMicroCoupler` so microscale and
+    macroscale solvers share the exact same molecular O₂ diffusivity closure.
+  - Added optional `cathode_cl_mpl_closures` scoping in `MacroModel` and
+    `solve_macro` so offline pore-network closures can target cathode CL/MPL
+    cells identically to online coupling without modifying anode or GDL layers.
+  - Added optional `frozen_mpl_network` / per-edge deterministic throat radius
+    helpers for paired CL topology studies at fixed MPL structure.
+
+### Fixed
+
+- **Joint event-coupled Picard refinement (`pemfrost.bridge.online_coupler`)**:
+  - Re-solves the in-step Picard fixed point at every candidate event time
+    during root refinement so terminal states satisfy both the event bracket
+    and the coupling tolerance, aligning terminal history and micro snapshots.
+- **Non-silent event refinement and ordering (`pemfrost.macro.solver`, `pemfrost.bridge.online_coupler`)**:
+  - Removed silent fallback to the unrefined full-step endpoint when event
+    bisection encounters a solver exception; failures now trigger adaptive
+    step-size backoff and return `numerical_failure` when unrecoverable,
+    preventing multi-event ordering inversions.
+- **Unified reference-state enthalpy for vapor product water (`pemfrost.macro.model`)**:
+  - Evaluated ORR product-water enthalpy at the unified liquid-water reference
+    state matching $E_{\text{rev}}$ and $\dot{q}_{\text{rev}}$, ensuring direct
+    vapor injection ($w_v > 0$) deducts the exact latent heat of vaporization
+    in the temperature DAE without double-counting upon condensation.
+- **Mass-conserving pore-scale projection and audited snapshot residuals (`pemfrost.bridge.online_coupler`)**:
+  - Converted Gibbs–Thomson unfrozen pore-ice excess to supercooled liquid
+    using exact water mass conservation ($\rho_i / \rho_l$) and recorded
+    measured projection mass residuals in `capture_micro_snapshot` instead of
+    placeholder zeros.
+
+## [0.1.0] - 2026-12-24
+
 ### Added
 
 - **Core infrastructure (`pemfrost.core`)**:
@@ -95,4 +135,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Enforced 100% AST docstring coverage and Sphinx/Napoleon syntax hygiene
   across all public modules, classes, methods, and functions.
 
-[Unreleased]: https://github.com/JayWillow0/pemfrost/commits/main
+[Unreleased]: https://github.com/JayWillow0/pemfrost/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/JayWillow0/pemfrost/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/JayWillow0/pemfrost/commits/v0.1.0
