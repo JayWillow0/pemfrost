@@ -672,3 +672,349 @@ def test_cathode_cl_mpl_scoped_closures_do_not_alter_anode_or_gdl() -> None:
     )
     # Cathode voltage shifts because cathode CL/MPL closures were applied
     assert abs(float(ev_b.voltage_v) - float(ev_s.voltage_v)) > 0.01
+
+
+def test_explicit_event_post_sync_voltage_cutoff_not_missed() -> None:
+    """Explicit online coupling must catch voltage_cutoff crossings occurring during algebraic sync."""
+    net = build_cl_mpl_composite(n_pores_cl=400, n_pores_mpl=500, mpl_thickness_m=30.0e-6, seed=42)
+    model = MacroModel(
+        "tajiri2007_minus20c_calibrated",
+        overrides={"macro.lambda_init": 2.9},
+        protocol=ConstantCurrent(3025.0),
+    )
+    coupler = OnlineMacroMicroCoupler(
+        model,
+        net,
+        coupling_config=OnlineCouplingConfig(
+            coupling_mode="explicit_event",
+            dt_step_s=1.0,
+            relax_alpha=1.0,
+            ice_trigger_tol=0.005,
+            temp_trigger_tol_k=0.5,
+            solve_reactive_o2_diagnostic=False,
+        ),
+    )
+    res = coupler.run(t_end_s=40.0)
+    mres = res.macro_result
+    assert mres.termination.status == "event:voltage_cutoff"
+    assert mres.termination.classification == "physical"
+    assert float(mres.scalars["voltage_v"][-1]) <= 0.30
+    assert mres.times_s[-1] < 40.0
+    # No post-cutoff steps were accepted after crossing 0.30 V
+    assert np.all(mres.scalars["voltage_v"][:-1] > 0.30)
+    audit_conservation(mres, water_tol=1e-8, energy_tol=1e-8, charge_tol=1e-8, species_tol=1e-8)
+
+
+def test_nonfinite_event_indicator_rejected_across_solvers() -> None:
+    """A NaN event indicator must trigger numerical_failure and never allow a later event to win."""
+    from pemfrost.macro.events import EventSpec
+    from pemfrost.macro.solver import SolverOptions
+
+    def _make_nan_events() -> list[EventSpec]:
+        ev_nan = EventSpec(
+            name="nan_early",
+            description="Corrupted NaN indicator after t=0.05 s",
+            indicator=lambda d: float("nan") if float(d["time_s"]) > 0.05 else 1.0,
+            classification="physical",
+            terminal=True,
+        )
+        ev_late = EventSpec(
+            name="late_valid",
+            description="Valid later event at t=0.30 s",
+            indicator=lambda d: 0.30 - float(d["time_s"]),
+            classification="physical",
+            terminal=True,
+        )
+        return [ev_nan, ev_late]
+
+    # 1. MacroSolver
+    m_macro = MacroModel("standard", events=_make_nan_events())
+    s_macro = MacroSolver(
+        m_macro, options=SolverOptions(dt_initial_s=0.5, dt_max_s=0.5, dt_min_s=0.5)
+    )
+    res_m = s_macro.solve(t_end_s=1.0)
+    assert res_m.termination.status == "numerical_failure"
+    assert res_m.termination.classification == "numerical"
+    assert res_m.termination.event_name is None
+
+    # 2. OnlineMacroMicroCoupler in both picard_tight and explicit_event
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, seed=42)
+    for mode in ("picard_tight", "explicit_event"):
+        m_on = MacroModel("standard", events=_make_nan_events())
+        coupler = OnlineMacroMicroCoupler(
+            m_on,
+            net,
+            coupling_config=OnlineCouplingConfig(
+                coupling_mode=mode,
+                dt_step_s=0.5,
+                solve_reactive_o2_diagnostic=False,
+            ),
+            solver_options=SolverOptions(dt_initial_s=0.5, dt_max_s=0.5, dt_min_s=0.5),
+        )
+        res_on = coupler.run(t_end_s=1.0)
+        assert res_on.macro_result.termination.status == "numerical_failure"
+        assert res_on.macro_result.termination.classification == "numerical"
+        assert res_on.macro_result.termination.event_name is None
+
+
+def test_online_event_reversed_order_midpoint_failure_and_left_state_consistency() -> None:
+    """Online modes must obey reversed registration, reject midpoint failures, and match left-state re-integration."""
+    from pemfrost.macro.events import EventSpec
+    from pemfrost.macro.solver import SolverOptions
+
+    def _make_reversed_events() -> list[EventSpec]:
+        ev_early = EventSpec(
+            name="early_root",
+            description="Analytical root at t=0.15 s",
+            indicator=lambda d: 0.15 - float(d["time_s"]),
+            classification="physical",
+            terminal=True,
+        )
+        ev_late = EventSpec(
+            name="late_root",
+            description="Analytical root at t=0.37 s",
+            indicator=lambda d: 0.37 - float(d["time_s"]),
+            classification="physical",
+            terminal=True,
+        )
+        return [ev_late, ev_early]
+
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, seed=42)
+    for mode in ("picard_tight", "explicit_event"):
+        # Reversed registration still resolves early_root cleanly
+        m_rev = MacroModel("standard", events=_make_reversed_events())
+        coupler = OnlineMacroMicroCoupler(
+            m_rev,
+            net,
+            coupling_config=OnlineCouplingConfig(
+                coupling_mode=mode,
+                dt_step_s=0.5,
+                solve_reactive_o2_diagnostic=False,
+            ),
+            solver_options=SolverOptions(dt_initial_s=0.5, dt_max_s=0.5, dt_min_s=0.5),
+        )
+        res = coupler.run(t_end_s=1.0)
+        mres = res.macro_result
+        assert mres.termination.status == "event:early_root"
+        assert mres.termination.time_s == pytest.approx(0.15, abs=5e-4)
+
+        # Verify committed terminal state matches direct re-integration from left state (t=0)
+        x0 = m_rev.initial_differential_state()
+        p_term = coupler._pack_ext_params(res.d_o2_rel_history[-1], res.f_ecsa_history[-1])
+        z0 = coupler.solver.initialize_algebraic(x0, ext_params=p_term, t_s=0.0)
+        _, _, _, diag_re = coupler.solver.step_once(
+            0.0, float(mres.times_s[-1]), x0, z0, ext_params=p_term
+        )
+        assert float(mres.scalars["voltage_v"][-1]) == pytest.approx(
+            float(diag_re["voltage_v"]), abs=5e-4
+        )
+
+        # Injected bisection midpoint failure at dt_min_s must return numerical_failure
+        m_mid = MacroModel("standard", events=_make_reversed_events())
+        coupler_mid = OnlineMacroMicroCoupler(
+            m_mid,
+            net,
+            coupling_config=OnlineCouplingConfig(
+                coupling_mode=mode,
+                dt_step_s=0.5,
+                solve_reactive_o2_diagnostic=False,
+            ),
+            solver_options=SolverOptions(dt_initial_s=0.5, dt_max_s=0.5, dt_min_s=0.5),
+        )
+        orig_step = coupler_mid.solver._step_idas
+
+        def _fail_midpoint(t_start, dt, x, z, *, ext_params=None, _orig=orig_step):
+            if abs(t_start + dt - 0.25) < 1e-9:
+                raise RuntimeError("Injected bisection midpoint failure")
+            return _orig(t_start, dt, x, z, ext_params=ext_params)
+
+        coupler_mid.solver._step_idas = _fail_midpoint  # type: ignore[method-assign]
+        res_mid = coupler_mid.run(t_end_s=1.0)
+        assert res_mid.macro_result.termination.status == "numerical_failure"
+        assert res_mid.macro_result.termination.classification == "numerical"
+
+
+def test_online_micro_update_counter_exact_on_failed_refinement_and_snapshots() -> None:
+    """n_micro_updates must match exact external evaluation count even after failed refinement retries."""
+    from pemfrost.macro.events import EventSpec
+    from pemfrost.macro.solver import SolverOptions
+
+    ev = EventSpec(
+        name="target_root",
+        description="Synthetic root at t=0.65 s",
+        indicator=lambda d: 0.65 - float(d["time_s"]),
+        classification="physical",
+        terminal=True,
+    )
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, seed=42)
+    model = MacroModel("standard", events=[ev])
+    coupler = OnlineMacroMicroCoupler(
+        model,
+        net,
+        coupling_config=OnlineCouplingConfig(
+            coupling_mode="picard_tight",
+            dt_step_s=1.0,
+            solve_reactive_o2_diagnostic=False,
+            snapshot_times_s=(0.0,),
+        ),
+        solver_options=SolverOptions(dt_initial_s=1.0, dt_max_s=1.0, dt_min_s=0.25),
+    )
+
+    # Spy on actual evaluate_micro_feedback invocations
+    external_calls = 0
+    orig_eval = coupler.evaluate_micro_feedback
+
+    def _counted_eval(diag):
+        nonlocal external_calls
+        external_calls += 1
+        return orig_eval(diag)
+
+    coupler.evaluate_micro_feedback = _counted_eval  # type: ignore[method-assign]
+
+    # Inject a deterministic refinement failure at the second midpoint (t=0.75 s) of the
+    # coarse dt=1.0 s bracket after midpoint t=0.5 s already ran micro evaluations, forcing
+    # _refine_coupled_event to raise, back off to dt=0.5 s, and record failed-refinement updates.
+    orig_step = coupler.solver._step_idas
+
+    def _fail_second_mid(t_start, dt, x, z, *, ext_params=None):
+        if abs(t_start) < 1e-12 and abs(dt - 0.75) < 1e-9:
+            raise RuntimeError("Injected refinement midpoint failure on coarse bracket")
+        return orig_step(t_start, dt, x, z, ext_params=ext_params)
+
+    coupler.solver._step_idas = _fail_second_mid  # type: ignore[method-assign]
+    res = coupler.run(t_end_s=1.0)
+    assert res.macro_result.termination.status == "event:target_root"
+    assert res.n_micro_updates == external_calls
+    assert res.n_failed_refinement_updates > 0
+    assert res.n_picard_backoffs >= 1
+    assert res.n_step_backoffs >= res.n_picard_backoffs
+    assert 0.0 in res.snapshots
+
+
+def test_empty_slice_raises_parameter_error_no_duplicate_pores() -> None:
+    """Fine macro stacks that leave a micro slice with zero pores must raise ParameterError."""
+    from pemfrost.macro import LayerStack
+
+    net = build_cl_standard(n_pores=50, seed=7)
+    fine_stack = LayerStack.default_mea(n_cl=48)
+    with pytest.raises(ParameterError, match="contains 0 pores"):
+        build_spatial_slice_map(fine_stack, net, couple_mpl=False)
+
+
+def test_manifest_distinguishes_stack_geometry_and_cathode_scoped_closures() -> None:
+    """Non-output RunManifest must distinguish mesh refinements and cathode_cl_mpl_closures."""
+    from pemfrost.macro import LayerStack
+
+    res_base = solve_macro("tajiri2007_minus20c_calibrated", t_end_s=0.5)
+    res_fine = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        stack=LayerStack.default_mea(n_cl=5, cl_grading_ratio=1.5),
+    )
+    res_scoped_a = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures={
+            "gas.effective_diffusivity_factor": lambda eps, sl, si, r_p=None, params=None: 0.05,
+        },
+    )
+    res_scoped_b = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures={
+            "gas.effective_diffusivity_factor": lambda eps, sl, si, r_p=None, params=None: 0.02,
+        },
+    )
+
+    assert res_base.manifest.config_hash != res_fine.manifest.config_hash
+    assert (
+        res_base.manifest.closures["stack_n_cells"] != res_fine.manifest.closures["stack_n_cells"]
+    )
+    assert (
+        res_base.manifest.closures["stack_geometry_hash"]
+        != res_fine.manifest.closures["stack_geometry_hash"]
+    )
+    assert res_base.manifest.config_hash != res_scoped_a.manifest.config_hash
+    assert res_scoped_a.manifest.config_hash != res_scoped_b.manifest.config_hash
+    assert res_scoped_a.manifest.closures["cathode_cl_mpl_closures"] != {}
+    assert (
+        res_scoped_a.manifest.closures["cathode_cl_mpl_closures"]
+        != res_scoped_b.manifest.closures["cathode_cl_mpl_closures"]
+    )
+
+
+def test_localize_cl_slices_exact_uniform_parity_and_gradient_isolation() -> None:
+    """Localized CL slice parity mode must match full 3D online identically on uniform CL states."""
+    net = build_cl_mpl_composite(
+        n_pores_cl=250, n_pores_mpl=350, cl_thickness_m=10.0e-6, mpl_thickness_m=30.0e-6, seed=42
+    )
+    model = MacroModel("tajiri2007_minus20c_calibrated", overrides={"macro.lambda_init": 2.9})
+    c_full = OnlineMacroMicroCoupler(
+        model,
+        net,
+        coupling_config=OnlineCouplingConfig(
+            coupling_mode="picard_tight",
+            localize_cl_slices=False,
+            solve_reactive_o2_diagnostic=False,
+        ),
+    )
+    c_loc = OnlineMacroMicroCoupler(
+        model,
+        net,
+        coupling_config=OnlineCouplingConfig(
+            coupling_mode="picard_tight",
+            localize_cl_slices=True,
+            solve_reactive_o2_diagnostic=False,
+        ),
+    )
+    sm = c_full.slice_map
+    t_arr = np.full(sm.n_slices, 253.15)
+    p_arr = np.full(sm.n_slices, 101325.0)
+    eta_arr = np.full(sm.n_ccl_slices, -0.4)
+
+    # 1. Uniform CL saturation -> bit-for-bit identical diffusivity and ECSA
+    si_unif = np.zeros(sm.n_slices)
+    si_unif[: sm.n_ccl_slices] = 0.48
+    d_full_u, f_full_u, _, _, _ = c_full._evaluate_micro_raw(
+        t_slice=t_arr,
+        p_slice=p_arr,
+        s_l_slice=np.zeros(sm.n_slices),
+        s_i_slice=si_unif,
+        eta_ccl_slice=eta_arr,
+        c_o2_gdl_mpl=10.0,
+        solve_reactive=False,
+    )
+    d_loc_u, f_loc_u, _, _, _ = c_loc._evaluate_micro_raw(
+        t_slice=t_arr,
+        p_slice=p_arr,
+        s_l_slice=np.zeros(sm.n_slices),
+        s_i_slice=si_unif,
+        eta_ccl_slice=eta_arr,
+        c_o2_gdl_mpl=10.0,
+        solve_reactive=False,
+    )
+    np.testing.assert_allclose(d_loc_u, d_full_u, rtol=0.0, atol=1e-15)
+    np.testing.assert_allclose(f_loc_u, f_full_u, rtol=0.0, atol=1e-15)
+
+    # 2. Strongly graded CL saturation -> localized mode eliminates nonlocal shadowing
+    si_grad = np.zeros(sm.n_slices)
+    si_grad[: sm.n_ccl_slices] = np.linspace(0.05, 0.78, sm.n_ccl_slices)
+    d_full_g, _, _, _, _ = c_full._evaluate_micro_raw(
+        t_slice=t_arr,
+        p_slice=p_arr,
+        s_l_slice=np.zeros(sm.n_slices),
+        s_i_slice=si_grad,
+        eta_ccl_slice=eta_arr,
+        c_o2_gdl_mpl=10.0,
+        solve_reactive=False,
+    )
+    d_loc_g, _, _, _, _ = c_loc._evaluate_micro_raw(
+        t_slice=t_arr,
+        p_slice=p_arr,
+        s_l_slice=np.zeros(sm.n_slices),
+        s_i_slice=si_grad,
+        eta_ccl_slice=eta_arr,
+        c_o2_gdl_mpl=10.0,
+        solve_reactive=False,
+    )
+    assert not np.allclose(d_loc_g[: sm.n_ccl_slices], d_full_g[: sm.n_ccl_slices], rtol=1e-2)
