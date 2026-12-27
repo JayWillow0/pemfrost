@@ -676,7 +676,7 @@ def test_cathode_cl_mpl_scoped_closures_do_not_alter_anode_or_gdl() -> None:
 
 def test_explicit_event_post_sync_voltage_cutoff_not_missed() -> None:
     """Explicit online coupling must catch voltage_cutoff crossings occurring during algebraic sync."""
-    net = build_cl_mpl_composite(n_pores_cl=400, n_pores_mpl=500, mpl_thickness_m=30.0e-6, seed=42)
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, mpl_thickness_m=30.0e-6, seed=42)
     model = MacroModel(
         "tajiri2007_minus20c_calibrated",
         overrides={"macro.lambda_init": 2.9},
@@ -691,6 +691,7 @@ def test_explicit_event_post_sync_voltage_cutoff_not_missed() -> None:
             relax_alpha=1.0,
             ice_trigger_tol=0.005,
             temp_trigger_tol_k=0.5,
+            zero_ice_calibration_mode="absolute",
             solve_reactive_o2_diagnostic=False,
         ),
     )
@@ -698,8 +699,10 @@ def test_explicit_event_post_sync_voltage_cutoff_not_missed() -> None:
     mres = res.macro_result
     assert mres.termination.status == "event:voltage_cutoff"
     assert mres.termination.classification == "physical"
+    assert "post-step micro-macro algebraic sync" in mres.termination.message
+    assert float(mres.times_s[-1]) == pytest.approx(32.0, abs=1e-9)
     assert float(mres.scalars["voltage_v"][-1]) <= 0.30
-    assert mres.times_s[-1] < 40.0
+    assert float(mres.scalars["voltage_v"][-2]) > 0.30
     # No post-cutoff steps were accepted after crossing 0.30 V
     assert np.all(mres.scalars["voltage_v"][:-1] > 0.30)
     audit_conservation(mres, water_tol=1e-8, energy_tol=1e-8, charge_tol=1e-8, species_tol=1e-8)
@@ -885,6 +888,7 @@ def test_online_micro_update_counter_exact_on_failed_refinement_and_snapshots() 
     res = coupler.run(t_end_s=1.0)
     assert res.macro_result.termination.status == "event:target_root"
     assert res.n_micro_updates == external_calls
+    assert res.n_failed_refinements >= 1
     assert res.n_failed_refinement_updates > 0
     assert res.n_picard_backoffs >= 1
     assert res.n_step_backoffs >= res.n_picard_backoffs
@@ -1018,3 +1022,165 @@ def test_localize_cl_slices_exact_uniform_parity_and_gradient_isolation() -> Non
         solve_reactive=False,
     )
     assert not np.allclose(d_loc_g[: sm.n_ccl_slices], d_full_g[: sm.n_ccl_slices], rtol=1e-2)
+
+
+def test_initial_state_already_violated_event_terminates_at_t0() -> None:
+    """An initial-state voltage cutoff must terminate at t=0 across MacroSolver and online modes."""
+    from pemfrost.macro import PiecewiseProfile, SolverOptions
+
+    # Initial current 3900 A/m^2 drops V(0) below 0.30 V before ramping down to 500 A/m^2
+    proto_viol = PiecewiseProfile(times_s=(0.0, 0.5, 1.0), values=(3900.0, 500.0, 500.0))
+    proto_ok = PiecewiseProfile(times_s=(0.0, 0.5, 1.0), values=(3400.0, 500.0, 500.0))
+    opts = SolverOptions(dt_initial_s=0.5, dt_max_s=0.5)
+
+    res_m = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=1.0,
+        overrides={"macro.lambda_init": 2.9},
+        protocol=proto_viol,
+        solver_options=opts,
+    )
+    assert res_m.termination.status == "event:voltage_cutoff"
+    assert res_m.termination.time_s == 0.0
+    assert res_m.times_s.size == 1
+    assert float(res_m.scalars["voltage_v"][0]) <= 0.30
+
+    res_m_ok = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=1.0,
+        overrides={"macro.lambda_init": 2.9},
+        protocol=proto_ok,
+        solver_options=opts,
+    )
+    assert res_m_ok.termination.status == "completed"
+
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, mpl_thickness_m=30.0e-6, seed=42)
+    for mode in ("picard_tight", "explicit_event"):
+        res_on = run_online_coupled_cold_start(
+            "tajiri2007_minus20c_calibrated",
+            net,
+            t_end_s=1.0,
+            overrides={"macro.lambda_init": 2.9},
+            protocol=proto_viol,
+            coupling_config=OnlineCouplingConfig(
+                coupling_mode=mode,
+                dt_step_s=0.5,
+                solve_reactive_o2_diagnostic=False,
+            ),
+            solver_options=opts,
+        )
+        assert res_on.macro_result.termination.status == "event:voltage_cutoff"
+        assert res_on.macro_result.termination.time_s == 0.0
+        assert res_on.macro_result.times_s.size == 1
+
+
+def test_piecewise_profile_knot_excursion_detected_across_solvers() -> None:
+    """PiecewiseProfile interior knots must be respected so V-shaped excursions are not skipped."""
+    from pemfrost.macro import PiecewiseProfile, SolverOptions
+
+    # V-shaped voltage dip: 0.50 -> 0.28 -> 0.50 V with exact analytical crossing at 5/22 ~= 0.22727 s
+    proto_dip = PiecewiseProfile(
+        times_s=(0.0, 0.25, 0.50),
+        values=(0.50, 0.28, 0.50),
+        mode="voltage",
+    )
+    opts = SolverOptions(dt_initial_s=0.5, dt_max_s=0.5)
+
+    res_m = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        overrides={"macro.lambda_init": 2.9},
+        protocol=proto_dip,
+        solver_options=opts,
+    )
+    assert res_m.termination.status == "event:voltage_cutoff"
+    assert res_m.termination.time_s == pytest.approx(5.0 / 22.0, abs=1.0e-3)
+
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, mpl_thickness_m=30.0e-6, seed=42)
+    for mode in ("picard_tight", "explicit_event"):
+        res_on = run_online_coupled_cold_start(
+            "tajiri2007_minus20c_calibrated",
+            net,
+            t_end_s=0.5,
+            overrides={"macro.lambda_init": 2.9},
+            protocol=proto_dip,
+            coupling_config=OnlineCouplingConfig(
+                coupling_mode=mode,
+                dt_step_s=0.5,
+                solve_reactive_o2_diagnostic=False,
+            ),
+            solver_options=opts,
+        )
+        assert res_on.macro_result.termination.status == "event:voltage_cutoff"
+        assert res_on.macro_result.termination.time_s == pytest.approx(5.0 / 22.0, abs=1.0e-3)
+
+
+def test_manifest_distinguishes_ecsa_liquid_weight_and_tags_custom_probe_scope() -> None:
+    """Built-in closure metadata must distinguish ecsa_liquid_weight and tag probe-only user closures."""
+    from pemfrost.bridge import homogenize_effective_properties, to_macro_closures
+    from pemfrost.micro import run_mode_a_sweep
+
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, mpl_thickness_m=30.0e-6, seed=42)
+    sweep = run_mode_a_sweep(
+        net,
+        sat_levels=(0.0, 0.15, 0.35, 0.60),
+        compute_in_plane=False,
+        save_snapshots=False,
+    )
+    table = homogenize_effective_properties(sweep, saturation_basis="cl", n_grid=21)
+    b_w0 = to_macro_closures(table, ecsa_liquid_weight=0.0, include_capillary=False)
+    b_w0_rep = to_macro_closures(table, ecsa_liquid_weight=0.0, include_capillary=False)
+    b_w1 = to_macro_closures(table, ecsa_liquid_weight=1.0, include_capillary=False)
+
+    res_w0 = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures=b_w0.closures,
+    )
+    res_w0_rep = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures=b_w0_rep.closures,
+    )
+    res_w1 = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures=b_w1.closures,
+    )
+
+    assert res_w0.manifest.config_hash == res_w0_rep.manifest.config_hash
+    assert res_w0.manifest.config_hash != res_w1.manifest.config_hash
+    ecsa_meta_0 = res_w0.manifest.closures["cathode_cl_mpl_closures"][
+        "electrochem.ecsa_availability"
+    ]
+    ecsa_meta_1 = res_w1.manifest.closures["cathode_cl_mpl_closures"][
+        "electrochem.ecsa_availability"
+    ]
+    assert ecsa_meta_0["fingerprint_scope"] == "metadata+tables+probes"
+    assert ecsa_meta_0["metadata"]["ecsa_liquid_weight"] == 0.0
+    assert ecsa_meta_1["metadata"]["ecsa_liquid_weight"] == 1.0
+
+    # Custom unannotated closures differing in porosity dependence are distinguished and tagged probe_only
+    def _make_custom(a: float):
+        def _fn(eps, sl, si, r_p=None, params=None):
+            return 0.05 + a * (eps - 0.30) ** 2
+
+        return _fn
+
+    res_c0 = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures={"gas.effective_diffusivity_factor": _make_custom(0.0)},
+    )
+    res_c1 = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures={"gas.effective_diffusivity_factor": _make_custom(0.8)},
+    )
+    assert res_c0.manifest.config_hash != res_c1.manifest.config_hash
+    assert (
+        res_c0.manifest.closures["cathode_cl_mpl_closures"]["gas.effective_diffusivity_factor"][
+            "fingerprint_scope"
+        ]
+        == "probe_only"
+    )
