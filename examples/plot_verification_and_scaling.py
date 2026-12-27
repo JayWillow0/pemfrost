@@ -122,7 +122,9 @@ def main() -> None:
     # Panel c: Framework-wide conservation residuals across all 5 modes
     # ------------------------------------------------------------------
     print("3. Auditing conservation residuals across all 5 simulation modes...")
-    net_c = build_cl_mpl_composite(n_pores_cl=400, n_pores_mpl=600, mpl_thickness_m=30.0e-6, seed=42)
+    net_c = build_cl_mpl_composite(
+        n_pores_cl=400, n_pores_mpl=600, mpl_thickness_m=30.0e-6, seed=42
+    )
     r_macro = solve_macro(
         "tajiri2007_minus20c_calibrated",
         t_end_s=30.0,

@@ -48,7 +48,9 @@ def _result_row(case_name: str, result) -> dict[str, object]:
         "max_ccl_ice": round(float(np.max(result.scalars["max_ccl_ice"])), 4),
         "peak_ccl_liquid": round(float(np.max(result.scalars["max_ccl_liquid"])), 4),
         "water_rel_residual": result.budget.water_rel_residual,
+        "max_species_rel_residual": max(result.budget.species_rel_residuals.values()),
         "energy_rel_residual": result.budget.energy_rel_residual,
+        "charge_rel_residual": result.budget.charge_rel_residual,
         "mean_temp_end_c": round(float(temp_c[-1]), 3),
         "mean_temp_max_c": round(float(temp_c.max()), 3),
     }
@@ -70,14 +72,22 @@ def main() -> None:
 
     plt = _import_plt()
     apply_nature_style(font_size=7.0, axes_linewidth=0.8)
-    opts = SolverOptions(dt_max_s=1.0)
+    opts = SolverOptions(dt_max_s=0.5)
     protocol = ConstantCurrent(1000.0)
 
     # ------------------------------------------------------------------
-    # Panel a: Nucleation & supercooled water kinetics (-10 C, lam0=6.5)
+    # Panel a: Single-factor nucleation & supercooled water kinetics (-10 C, lam0=6.5)
+    # All three curves share the identical Murphy-Koop dual p_sat closures so only
+    # the nucleation closure varies across curves.
     # ------------------------------------------------------------------
-    print("1. Running nucleation & supercooling ablation (-10 degC)...")
-    base_a = {"macro.t_init": 263.15, "macro.t_ambient": 263.15, "macro.lambda_init": 6.5}
+    print("1. Running nucleation & supercooling ablation (-10 degC, unified Murphy-Koop p_sat)...")
+    base_a = {
+        "macro.t_init": 263.15,
+        "macro.t_ambient": 263.15,
+        "macro.lambda_init": 6.5,
+        "thermo.p_sat_liquid": "murphy_koop_liquid",
+        "thermo.p_sat_ice": "murphy_koop_ice",
+    }
     nuc_specs = [
         (
             "Equilibrium gate (0.05 K)",
@@ -88,8 +98,6 @@ def main() -> None:
         (
             "Supercooling trigger (5 K)",
             {
-                "thermo.p_sat_liquid": "murphy_koop_liquid",
-                "thermo.p_sat_ice": "murphy_koop_ice",
                 "phase.nucleation_model": "supercooling_trigger",
                 "phase.nucleation.supercooling_threshold_k": 5.0,
             },
@@ -99,8 +107,6 @@ def main() -> None:
         (
             "Supercooling trigger (12 K)",
             {
-                "thermo.p_sat_liquid": "murphy_koop_liquid",
-                "thermo.p_sat_ice": "murphy_koop_ice",
                 "phase.nucleation_model": "supercooling_trigger",
                 "phase.nucleation.supercooling_threshold_k": 12.0,
             },
@@ -226,7 +232,11 @@ def main() -> None:
     # ------------------------------------------------------------------
     print("4. Running 7-case controlled macroscale ablation suite...")
     ablation = run_macro_ablation_suite(
-        t_init_k=253.15, lambda_init=6.0, current_density_a_per_m2=1000.0, t_end_s=80.0
+        t_init_k=253.15,
+        lambda_init=6.0,
+        current_density_a_per_m2=1000.0,
+        t_end_s=80.0,
+        solver_options=opts,
     )
 
     # Panels a, b and c: one row per run, so that every plotted curve has source data
@@ -276,7 +286,9 @@ def main() -> None:
                     "max_ccl_ice": round(a.max_ccl_ice, 4),
                     "peak_ccl_liquid": round(a.peak_ccl_liquid, 4),
                     "water_rel_residual": a.water_rel_residual,
+                    "max_species_rel_residual": a.max_species_rel_residual,
                     "energy_rel_residual": a.energy_rel_residual,
+                    "charge_rel_residual": a.charge_rel_residual,
                     "mean_temp_end_c": "",
                     "mean_temp_max_c": "",
                 }

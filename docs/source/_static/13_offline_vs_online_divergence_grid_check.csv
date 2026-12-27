@@ -1,3 +1,4 @@
-case,n_cells,t_offline_s,status_offline,t_online_s,status_online,dt_online_minus_offline_s,mode_flip
-step_005_025_z4,25,56.5,event:voltage_cutoff,63.14,event:voltage_cutoff,6.64,False
-thermal_m8c_z6,25,78.71,event:pore_blockage,79.35,event:pore_blockage,0.64,False
+case,n_cells,t_offline_s,status_offline,t_local_slice_s,status_local_slice,t_online_s,status_online,dt_online_minus_offline_s,dt_online_minus_local_slice_s,rmse_offline_mv,rmse_local_slice_mv,max_dv_offline_mv,max_dv_local_slice_mv,mode_flip,mode_flip_local_slice
+step_005_025_z4,25,55.59,event:voltage_cutoff,63.42,event:voltage_cutoff,63.14,event:voltage_cutoff,7.55,-0.27,5.65,5.0,48.5,43.7,False,False
+step_005_025_z6,25,64.14,event:pore_blockage,64.12,event:pore_blockage,64.11,event:pore_blockage,-0.03,-0.0,10.31,0.65,30.05,3.51,False,False
+thermal_m8c_z6,25,79.42,event:pore_blockage,79.19,event:pore_blockage,79.35,event:pore_blockage,-0.07,0.16,15.16,4.42,96.47,37.89,False,False

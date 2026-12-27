@@ -85,7 +85,7 @@ def test_shadowing_ignores_gaps_inside_a_frozen_slice(divergence) -> None:
     lookup = np.ones(3)
     assert divergence.shadowing_time_s(t, ice, online, lookup) == 2.0
     time_s, label, value = divergence.shadowing_annotation(t, ice, online, lookup)
-    assert (time_s, label, value) == (2.0, "Dead-cluster\nshadowing\n($s_i \\approx 0.000$)", 0.5)
+    assert (time_s, label, value) == (2.0, "Non-local\nshadowing\n($s_i \\approx 0.000$)", 0.5)
 
 
 def test_shadowing_picks_the_largest_gap_while_ice_free(divergence) -> None:

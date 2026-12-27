@@ -1,7 +1,7 @@
-case,t_offline_s,status_offline,t_local_alloc_s,status_local_alloc,t_online_s,status_online,dt_online_minus_offline_s,dt_online_minus_local_alloc_s,voltage_rmse_mv,rmse_local_alloc_mv,max_voltage_diff_mv,max_ccl_ice_gradient,mode_flip,t_uncoupled_s,status_uncoupled,uncoupled_rmse_mv
-step_010_030_z4,43.69,event:voltage_cutoff,43.83,event:voltage_cutoff,42.13,event:voltage_cutoff,-1.57,-1.7,6.7,6.31,65.03,0.1366,False,49.16,event:voltage_cutoff,
-step_005_025_z4,55.34,event:voltage_cutoff,58.93,event:voltage_cutoff,53.88,event:voltage_cutoff,-1.46,-5.05,9.27,9.14,109.93,0.0296,False,,,
-const_010_z6,88.56,event:pore_blockage,88.89,event:pore_blockage,88.77,event:pore_blockage,0.21,-0.12,19.46,3.19,170.25,0.521,False,90.32,event:pore_blockage,4.13
-step_005_025_z6,60.87,event:voltage_cutoff,63.32,event:pore_blockage,62.49,event:voltage_cutoff,1.62,-0.83,11.17,13.96,51.85,0.0259,False,,,
-thermal_m8c_z6,74.74,event:voltage_cutoff,76.74,event:pore_blockage,76.19,event:pore_blockage,1.45,-0.55,28.17,7.92,266.01,0.5825,True,,,
-ramp_005_035_z6,49.04,event:voltage_cutoff,52.24,event:voltage_cutoff,50.04,event:voltage_cutoff,1.0,-2.2,5.95,3.95,40.52,0.1337,False,,,
+case,t_offline_s,status_offline,t_local_slice_s,status_local_slice,t_online_s,status_online,dt_online_minus_offline_s,dt_online_minus_local_slice_s,voltage_rmse_mv,rmse_local_slice_mv,max_voltage_diff_mv,max_dv_local_slice_mv,max_ccl_ice_gradient,mode_flip,mode_flip_local_slice,t_uncoupled_s,status_uncoupled,uncoupled_rmse_mv
+step_010_030_z4,41.95,event:voltage_cutoff,44.15,event:voltage_cutoff,42.13,event:voltage_cutoff,0.18,-2.02,5.31,3.11,29.94,47.13,0.1366,False,False,49.16,event:voltage_cutoff,
+step_005_025_z4,54.42,event:voltage_cutoff,61.72,event:voltage_cutoff,53.88,event:voltage_cutoff,-0.54,-7.84,5.52,5.6,45.61,86.48,0.0296,False,False,,,
+const_010_z6,89.41,event:pore_blockage,88.83,event:pore_blockage,88.77,event:pore_blockage,-0.65,-0.06,8.26,1.74,46.59,12.52,0.521,False,False,90.32,event:pore_blockage,4.13
+step_005_025_z6,62.27,event:voltage_cutoff,62.52,event:voltage_cutoff,62.49,event:voltage_cutoff,0.22,-0.03,11.34,0.63,35.98,7.08,0.0259,False,False,,,
+thermal_m8c_z6,76.14,event:pore_blockage,76.06,event:pore_blockage,76.19,event:pore_blockage,0.05,0.13,19.57,5.95,167.33,47.03,0.5825,False,False,,,
+ramp_005_035_z6,48.87,event:voltage_cutoff,50.04,event:voltage_cutoff,50.04,event:voltage_cutoff,1.17,-0.0,9.74,0.13,44.61,1.64,0.1337,False,False,,,

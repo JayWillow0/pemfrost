@@ -91,9 +91,7 @@ def _rewire_cl_to_knn_preserving_mpl(
         if (u, v) in shared_radii:
             new_r[i] = shared_radii[(u, v)]
         else:
-            edge_rng = np.random.default_rng(
-                (net_backbone.seed + 1) * 1_000_003 + u * 10_007 + v
-            )
+            edge_rng = np.random.default_rng((net_backbone.seed + 1) * 1_000_003 + u * 10_007 + v)
             aspect = 0.45 + float(edge_rng.random()) * (0.85 - 0.45)
             r_min = float(min(r_pore[u], r_pore[v]))
             new_r[i] = min(aspect * r_min, r_min)

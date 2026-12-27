@@ -63,7 +63,9 @@ def _voltage_integral_rmse_mv(
     t_end = min(float(t_test[-1]), float(t_ref[-1]))
     if t_end <= 0.0:
         return 0.0
-    union = np.unique(np.concatenate([t_test[t_test <= t_end], t_ref[t_ref <= t_end], [0.0, t_end]]))
+    union = np.unique(
+        np.concatenate([t_test[t_test <= t_end], t_ref[t_ref <= t_end], [0.0, t_end]])
+    )
     vt = np.interp(union, t_test, v_test)
     vr = np.interp(union, t_ref, v_ref)
     diff = (vt - vr) * 1.0e3
@@ -99,9 +101,7 @@ def main() -> None:
     apply_nature_style(font_size=7.0, axes_linewidth=0.8)
 
     preset = "tajiri2007_minus20c_calibrated"
-    net = build_cl_mpl_composite(
-        n_pores_cl=320, n_pores_mpl=480, mpl_thickness_m=30.0e-6, seed=42
-    )
+    net = build_cl_mpl_composite(n_pores_cl=320, n_pores_mpl=480, mpl_thickness_m=30.0e-6, seed=42)
     overrides = {"macro.lambda_init": 2.9}
     protocol = ConstantCurrent(1000.0)
     opts = SolverOptions(dt_max_s=1.0)
@@ -229,8 +229,10 @@ def main() -> None:
                     "integral_rmse_mv": round(err_i, 4),
                     "stop_s": round(float(r_cur.macro_result.termination.time_s), 3),
                     "pnm_calls": r_cur.n_micro_updates,
+                    "failed_refinement_updates": r_cur.n_failed_refinement_updates,
                     "wall_s": round(r_cur.wall_time_s, 3),
-                    "backoffs": r_cur.n_picard_backoffs,
+                    "backoffs": r_cur.n_step_backoffs,
+                    "picard_backoffs": r_cur.n_picard_backoffs,
                     "n_steps": int(dts_actual.size),
                     "n_nominal_dt_steps": n_nominal,
                 }
@@ -268,7 +270,10 @@ def main() -> None:
                 "rmse_mv": round(err, 4),
                 "stop_s": round(float(r.macro_result.termination.time_s), 3),
                 "pnm_calls": r.n_micro_updates,
+                "failed_refinement_updates": r.n_failed_refinement_updates,
                 "wall_s": round(r.wall_time_s, 3),
+                "backoffs": r.n_step_backoffs,
+                "picard_backoffs": r.n_picard_backoffs,
             }
         )
 
@@ -286,7 +291,10 @@ def main() -> None:
             "rmse_mv": 0.0,
             "stop_s": round(float(res_ref.macro_result.termination.time_s), 3),
             "pnm_calls": res_ref.n_micro_updates,
+            "failed_refinement_updates": res_ref.n_failed_refinement_updates,
             "wall_s": round(res_ref.wall_time_s, 3),
+            "backoffs": res_ref.n_step_backoffs,
+            "picard_backoffs": res_ref.n_picard_backoffs,
         }
     )
     for param, coupled in ((0.25, res_ref), (1.0, pic_runs[1.0])):
@@ -333,8 +341,10 @@ def main() -> None:
                 "integral_rmse_mv",
                 "stop_s",
                 "pnm_calls",
+                "failed_refinement_updates",
                 "wall_s",
                 "backoffs",
+                "picard_backoffs",
                 "n_steps",
                 "n_nominal_dt_steps",
                 "metric",
@@ -474,7 +484,8 @@ def main() -> None:
             fontsize=5.2,
             color=NATURE_PALETTE["vermilion"],
         )
-    pic_offsets = [(-2, 6), (0, 6), (16, 8), (-14, 8)]
+    # dt_vals order: [0.5, 1.0, 2.0, 4.0] -> exact calls ~ [405, 249, 135, 176]
+    pic_offsets = [(-2, 7), (0, 7), (0, 12), (14, 7)]
     for (tag, calls, _, err), off in zip(pareto_pic, pic_offsets, strict=True):
         ax_c.annotate(
             tag,
