@@ -63,7 +63,7 @@ def test_cutoff_label_reports_the_interpolated_temperature(divergence) -> None:
     temperature = np.array([-8.0, 0.0])
     time_s, label = divergence.cutoff_annotation(t, np.array([1.0, 0.0]), temperature)
     assert time_s == pytest.approx(9.9)
-    assert label == "False offline\ncutoff at -0.1 °C"
+    assert label == "Mode A lookup\n1% cutoff (-0.1 °C)"
 
 
 def test_shadowing_absent_from_the_run_is_not_annotated(divergence) -> None:

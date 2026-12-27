@@ -27,8 +27,122 @@ import numpy as np
 
 from pemfrost.bridge import OnlineCouplingConfig, run_online_coupled_cold_start
 from pemfrost.macro import ConstantCurrent, LayerStack, SolverOptions, solve_macro
-from pemfrost.micro import build_cl_mpl_composite
+from pemfrost.micro import PorousNetwork, build_cl_mpl_composite
+from pemfrost.micro.generator import _build_knn_throats
 from pemfrost.viz import NATURE_DOUBLE_COL_IN, NATURE_PALETTE, apply_nature_style
+
+
+def _layer_degree_stats(net: PorousNetwork) -> tuple[float, float, int]:
+    """Return ``(cl_mean_degree, mpl_mean_degree, n_interfacial_throats)``."""
+    deg = np.zeros(net.n_pores, dtype=float)
+    np.add.at(deg, net.throat_conns[:, 0], 1.0)
+    np.add.at(deg, net.throat_conns[:, 1], 1.0)
+    cl_mask = net.region_mask("CL")
+    mpl_mask = net.region_mask("MPL")
+    n_iface = int(np.sum(net.throat_props["is_interfacial"]))
+    return float(np.mean(deg[cl_mask])), float(np.mean(deg[mpl_mask])), n_iface
+
+
+def _rewire_cl_to_knn_preserving_mpl(
+    net_backbone: PorousNetwork,
+    *,
+    mean_coordination: float = 6.0,
+) -> PorousNetwork:
+    """Replace only CL-internal throats with spatial k-NN while freezing MPL and interfacial edges.
+
+    Every pore coordinate, radius, volume, Pt area, contact angle, MPL-internal throat,
+    CL/MPL interfacial throat, and every shared CL-internal edge's throat radius is
+    preserved bit-identically from ``net_backbone``.
+    """
+    cl_mask = net_backbone.region_mask("CL")
+    cl_idx = np.flatnonzero(cl_mask)
+    conns = net_backbone.throat_conns
+    p0, p1 = conns[:, 0], conns[:, 1]
+    is_cl_internal = cl_mask[p0] & cl_mask[p1]
+    keep_mask = ~is_cl_internal  # MPL-internal + CL/MPL interfacial throats
+
+    # Map existing CL-internal undirected edges to their exact baseline throat radius
+    shared_radii: dict[tuple[int, int], float] = {}
+    for tid in np.flatnonzero(is_cl_internal):
+        u, v = int(p0[tid]), int(p1[tid])
+        key = (u, v) if u < v else (v, u)
+        shared_radii[key] = float(net_backbone.throat_radius[tid])
+
+    # Build spatial k-NN strictly inside CL pores
+    lx_m, ly_m, _ = net_backbone.domain_size_m
+    k_nn = max(3, int(round(0.75 * mean_coordination)))
+    knn_local, knn_len = _build_knn_throats(
+        net_backbone.pore_coords[cl_idx],
+        k_neighbors=k_nn,
+        lx=lx_m,
+        ly=ly_m,
+        periodic_xy=net_backbone.periodic_xy,
+    )
+    new_p0 = cl_idx[knn_local[:, 0]]
+    new_p1 = cl_idx[knn_local[:, 1]]
+    u_arr = np.minimum(new_p0, new_p1)
+    v_arr = np.maximum(new_p0, new_p1)
+
+    # Deterministic per-edge radius assignment for new edges (independent of array order)
+    new_r = np.empty(u_arr.size, dtype=float)
+    r_pore = net_backbone.pore_radius
+    for i in range(u_arr.size):
+        u, v = int(u_arr[i]), int(v_arr[i])
+        if (u, v) in shared_radii:
+            new_r[i] = shared_radii[(u, v)]
+        else:
+            edge_rng = np.random.default_rng(
+                (net_backbone.seed + 1) * 1_000_003 + u * 10_007 + v
+            )
+            aspect = 0.45 + float(edge_rng.random()) * (0.85 - 0.45)
+            r_min = float(min(r_pore[u], r_pore[v]))
+            new_r[i] = min(aspect * r_min, r_min)
+
+    theta_p = net_backbone.pore_props["contact_angle_rad"]
+    new_theta = 0.5 * (theta_p[u_arr] + theta_p[v_arr])
+    cl_area_mult = float(np.median(net_backbone.throat_props["area_multiplier"][is_cl_internal]))
+    new_area_mult = np.full(u_arr.size, cl_area_mult, dtype=float)
+    new_is_iface = np.zeros(u_arr.size, dtype=bool)
+    new_is_crack = np.zeros(u_arr.size, dtype=bool)
+
+    comb_conns = np.vstack([conns[keep_mask], np.column_stack([u_arr, v_arr])])
+    comb_r = np.concatenate([net_backbone.throat_radius[keep_mask], new_r])
+    comb_len = np.concatenate([net_backbone.throat_length[keep_mask], knn_len])
+    comb_props = {
+        "contact_angle_rad": np.concatenate(
+            [net_backbone.throat_props["contact_angle_rad"][keep_mask], new_theta]
+        ),
+        "is_interfacial": np.concatenate(
+            [net_backbone.throat_props["is_interfacial"][keep_mask], new_is_iface]
+        ),
+        "is_crack": np.concatenate(
+            [net_backbone.throat_props["is_crack"][keep_mask], new_is_crack]
+        ),
+        "area_multiplier": np.concatenate(
+            [net_backbone.throat_props["area_multiplier"][keep_mask], new_area_mult]
+        ),
+    }
+
+    return PorousNetwork(
+        pore_coords=net_backbone.pore_coords.copy(),
+        pore_radius=net_backbone.pore_radius.copy(),
+        pore_volume=net_backbone.pore_volume.copy(),
+        throat_conns=comb_conns,
+        throat_radius=comb_r,
+        throat_length=comb_len,
+        region_id=net_backbone.region_id.copy(),
+        region_names=net_backbone.region_names,
+        boundary_labels={k: v.copy() for k, v in net_backbone.boundary_labels.items()},
+        pore_props={k: v.copy() for k, v in net_backbone.pore_props.items()},
+        throat_props=comb_props,
+        domain_size_m=net_backbone.domain_size_m,
+        seed=net_backbone.seed,
+        periodic_xy=net_backbone.periodic_xy,
+        metadata={
+            **net_backbone.metadata,
+            "bimodal_topologies": ("random_knn_frozen_mpl", "knn"),
+        },
+    )
 
 
 def _make_cl_porosity_stack(eps_cl: float) -> LayerStack:
@@ -106,8 +220,13 @@ def main() -> None:
         stops = []
         for sd in seeds:
             net = build_cl_mpl_composite(
-                n_pores_cl=320, n_pores_mpl=480, mean_coordination=z_val, seed=sd
+                n_pores_cl=320,
+                n_pores_mpl=480,
+                mpl_thickness_m=30.0e-6,
+                mean_coordination=z_val,
+                seed=sd,
             )
+            deg_cl, deg_mpl, n_iface = _layer_degree_stats(net)
             r = run_online_coupled_cold_start(
                 preset,
                 net,
@@ -120,6 +239,19 @@ def main() -> None:
             m = r.macro_result
             ens.append((m.times_s, m.scalars["voltage_v"]))
             stops.append(float(m.termination.time_s))
+            csv_rows.append(
+                {
+                    "panel": "a_coordination_seed",
+                    "case": f"Z={z_val}_seed={sd}",
+                    "metric_1": round(float(m.termination.time_s), 3),
+                    "metric_2": round(float(m.scalars["voltage_v"][-1]), 4),
+                    "note": (
+                        f"{m.termination.status}; deg_CL={deg_cl:.2f}; "
+                        f"deg_MPL={deg_mpl:.2f}; n_iface={n_iface}"
+                    ),
+                    "picard_backoffs": r.n_picard_backoffs,
+                }
+            )
         z_results.append((z_val, lbl, col, ls, ens, stops))
         csv_rows.append(
             {
@@ -127,14 +259,14 @@ def main() -> None:
                 "case": f"Z={z_val}",
                 "metric_1": round(float(np.mean(stops)), 2),
                 "metric_2": round(float(np.std(stops, ddof=1)), 2),
-                "note": "mean_stop_s / sd_stop_s (n=3)",
+                "note": "mean_stop_s / sd_stop_s (n=3 composite-network target Z)",
             }
         )
 
     # ------------------------------------------------------------------
-    # Panel b: Synchronized macro-micro CL porosity & bimodal topology (0.20 A/cm^2)
+    # Panel b: Synchronized macro-micro CL porosity & paired frozen-MPL topology (0.20 A/cm^2)
     # ------------------------------------------------------------------
-    print("2. Running synchronized CL porosity and bimodal topology study (0.20 A/cm^2)...")
+    print("2. Running synchronized CL porosity and 3-seed frozen-MPL CL topology study...")
     micro_cases = [
         (
             r"$\varepsilon_{\mathrm{CL}} = 0.30$ (dense CL)",
@@ -144,7 +276,7 @@ def main() -> None:
             ":",
         ),
         (
-            r"$\varepsilon_{\mathrm{CL}} = 0.40$ (baseline backbone)",
+            r"$\varepsilon_{\mathrm{CL}} = 0.40$ (backbone, seed 42)",
             0.40,
             "agglomerate_backbone",
             NATURE_PALETTE["blue_main"],
@@ -157,23 +289,20 @@ def main() -> None:
             NATURE_PALETTE["teal_open"],
             "--",
         ),
-        (
-            r"$\varepsilon_{\mathrm{CL}} = 0.40$ (random k-NN)",
-            0.40,
-            "random_knn",
-            NATURE_PALETTE["amber"],
-            "-.",
-        ),
     ]
     micro_runs = []
+    backbone_40_seed42 = None
     for lbl, eps_cl, topo, col, ls in micro_cases:
         net = build_cl_mpl_composite(
             n_pores_cl=350,
             n_pores_mpl=500,
+            mpl_thickness_m=30.0e-6,
             cl_porosity=eps_cl,
             bimodal_topology=topo,
             seed=42,
         )
+        if abs(eps_cl - 0.40) < 1e-9:
+            backbone_40_seed42 = net
         r = run_online_coupled_cold_start(
             preset,
             net,
@@ -193,14 +322,102 @@ def main() -> None:
                 "metric_1": round(float(m.termination.time_s), 2),
                 "metric_2": round(float(m.scalars["voltage_v"][-1]), 4),
                 "note": m.termination.status,
+                "picard_backoffs": r.n_picard_backoffs,
             }
         )
+
+    # 3-seed paired frozen-MPL CL topology comparison at fixed eps_CL = 0.40
+    paired_bb_stops: list[float] = []
+    paired_knn_stops: list[float] = []
+    paired_pct_shifts: list[float] = []
+    for sd in seeds:
+        net_bb = (
+            backbone_40_seed42
+            if (sd == 42 and backbone_40_seed42 is not None)
+            else build_cl_mpl_composite(
+                n_pores_cl=350,
+                n_pores_mpl=500,
+                mpl_thickness_m=30.0e-6,
+                cl_porosity=0.40,
+                bimodal_topology="agglomerate_backbone",
+                seed=sd,
+            )
+        )
+        net_knn = _rewire_cl_to_knn_preserving_mpl(net_bb, mean_coordination=6.0)
+        deg_bb, mpl_bb, if_bb = _layer_degree_stats(net_bb)
+        deg_kn, mpl_kn, if_kn = _layer_degree_stats(net_knn)
+        assert abs(mpl_bb - mpl_kn) < 1e-12 and if_bb == if_kn
+        r_bb = run_online_coupled_cold_start(
+            preset,
+            net_bb,
+            t_end_s=70.0,
+            overrides={"macro.lambda_init": 2.9},
+            stack=_make_cl_porosity_stack(0.40),
+            protocol=ConstantCurrent(2000.0),
+            coupling_config=cfg_abs,
+            solver_options=opts,
+        )
+        r_kn = run_online_coupled_cold_start(
+            preset,
+            net_knn,
+            t_end_s=70.0,
+            overrides={"macro.lambda_init": 2.9},
+            stack=_make_cl_porosity_stack(0.40),
+            protocol=ConstantCurrent(2000.0),
+            coupling_config=cfg_abs,
+            solver_options=opts,
+        )
+        t_bb = float(r_bb.macro_result.termination.time_s)
+        t_kn = float(r_kn.macro_result.termination.time_s)
+        pct = 100.0 * (t_kn - t_bb) / t_bb
+        paired_bb_stops.append(t_bb)
+        paired_knn_stops.append(t_kn)
+        paired_pct_shifts.append(pct)
+        if sd == 42:
+            micro_runs.append(
+                (
+                    r"$\varepsilon_{\mathrm{CL}} = 0.40$ (k-NN, frozen MPL)",
+                    NATURE_PALETTE["amber"],
+                    "-.",
+                    r_kn.macro_result,
+                    r_kn,
+                )
+            )
+        csv_rows.append(
+            {
+                "panel": "b_paired_topology_seed",
+                "case": f"eps040_seed={sd}",
+                "metric_1": round(t_bb, 3),
+                "metric_2": round(t_kn, 3),
+                "note": (
+                    f"pct_shift={pct:+.2f}%; deg_CL={deg_bb:.2f}->{deg_kn:.2f}; "
+                    f"deg_MPL={mpl_bb:.2f}; n_iface={if_bb}; "
+                    f"status={r_bb.macro_result.termination.status}/{r_kn.macro_result.termination.status}"
+                ),
+                "picard_backoffs": r_kn.n_picard_backoffs,
+            }
+        )
+    csv_rows.append(
+        {
+            "panel": "b_paired_topology_summary",
+            "case": "eps040_frozen_mpl_n3",
+            "metric_1": round(float(np.mean(paired_pct_shifts)), 2),
+            "metric_2": round(float(np.std(paired_pct_shifts, ddof=1)), 2),
+            "note": (
+                f"mean_pct_shift / sd_pct_shift; "
+                f"bb={np.mean(paired_bb_stops):.2f}+/-{np.std(paired_bb_stops, ddof=1):.2f}s; "
+                f"knn={np.mean(paired_knn_stops):.2f}+/-{np.std(paired_knn_stops, ddof=1):.2f}s"
+            ),
+        }
+    )
 
     # ------------------------------------------------------------------
     # Panel c: Online PNM (absolute) vs. Bruggeman across current densities
     # ------------------------------------------------------------------
     print("3. Comparing online PNM vs. Bruggeman across current densities (0.10-0.30 A/cm^2)...")
-    net_base = build_cl_mpl_composite(n_pores_cl=350, n_pores_mpl=500, seed=42)
+    net_base = build_cl_mpl_composite(
+        n_pores_cl=350, n_pores_mpl=500, mpl_thickness_m=30.0e-6, seed=42
+    )
     i_cases = [
         (1000.0, r"0.10 A cm$^{-2}$", NATURE_PALETTE["blue_main"]),
         (2000.0, r"0.20 A cm$^{-2}$", NATURE_PALETTE["teal_open"]),
@@ -335,8 +552,8 @@ def main() -> None:
     ax_a.set_xlabel("Time (s)")
     ax_a.set_ylabel("Cell voltage (V)")
     ax_a.set_title(
-        r"CL connectivity $Z$ (0.25 A cm$^{-2}$, n = 3 seeds)",
-        fontsize=7.2,
+        r"Composite-network target $Z$ (0.25 A cm$^{-2}$, n = 3 seeds)",
+        fontsize=7.0,
         loc="left",
         pad=4.0,
     )

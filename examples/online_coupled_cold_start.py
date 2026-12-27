@@ -31,6 +31,8 @@ from pemfrost.bridge import (
 from pemfrost.diagnostics import audit_conservation
 from pemfrost.macro import ConstantCurrent, SolverOptions, solve_macro
 from pemfrost.micro import build_cl_mpl_composite, export_vtp, run_mode_a_sweep
+from pemfrost.physics.constants import P_ATM
+from pemfrost.physics.transport import d_o2_power_law_huo2019
 from pemfrost.viz import plot_online_coupling_comparison, render_dynamic_evolution_png
 
 
@@ -72,10 +74,22 @@ def _snapshot_audit_rows(res) -> list[dict[str, object]]:
         c_o2_cl = c_o2[in_cl]
         finite_cl = np.isfinite(c_o2_cl)
         v_fin = float(np.sum(vol_cl[finite_cl]))
+        acc_cl = (state == 0) & finite_cl
+        v_acc = float(np.sum(vol_cl[acc_cl]))
+        s_l_arr = (
+            np.asarray(snap.s_l_pore, dtype=float)[in_cl]
+            if hasattr(snap, "s_l_pore") and snap.s_l_pore is not None
+            else np.zeros_like(vol_cl)
+        )
+        s_i_arr = np.asarray(snap.s_i_pore, dtype=float)[in_cl]
+        gas_vol_cl = vol_cl * np.maximum(1.0 - s_i_arr - s_l_arr, 0.0)
+        v_acc_gas = float(np.sum(gas_vol_cl[acc_cl]))
+        pt_rem_tot = float(np.sum(pt_area[in_cl] * activity[in_cl]))
+        pt_rem_mem = float(np.sum(pt_mem * activity[near_membrane]))
         rows.append(
             {
                 "time_s": round(float(snap.time_s), 4),
-                "cl_ice_saturation": float(np.sum(vol_cl * snap.s_i_pore[in_cl]) / v_cl),
+                "cl_ice_saturation": float(np.sum(vol_cl * s_i_arr) / v_cl),
                 "cl_volume_fraction_accessible": float(np.sum(vol_cl[state == 0]) / v_cl),
                 "cl_volume_fraction_plugged": float(np.sum(vol_cl[state == 1]) / v_cl),
                 "cl_volume_fraction_isolated": float(np.sum(vol_cl[state == 2]) / v_cl),
@@ -84,18 +98,29 @@ def _snapshot_audit_rows(res) -> list[dict[str, object]]:
                 "pt_loss_plugged": float(percolation.pt_loss_plugged),
                 "pt_loss_isolated": float(percolation.pt_loss_inaccessible),
                 "pt_activity_membrane_side": (
-                    float(np.sum(pt_mem * activity[near_membrane]) / w_pt_mem)
-                    if w_pt_mem > 0.0
-                    else 0.0
+                    float(pt_rem_mem / w_pt_mem) if w_pt_mem > 0.0 else 0.0
                 ),
                 "pt_activity_interface_side": (
                     float(np.sum(pt_iface * activity[near_interface]) / w_pt_iface)
                     if w_pt_iface > 0.0
                     else 0.0
                 ),
+                "pt_share_of_remaining_membrane_side": (
+                    float(pt_rem_mem / pt_rem_tot) if pt_rem_tot > 0.0 else float("nan")
+                ),
                 "cl_mean_o2_over_gdl": (
                     float(np.sum(vol_cl[finite_cl] * c_o2_cl[finite_cl]) / v_fin)
                     if v_fin > 0.0
+                    else float("nan")
+                ),
+                "cl_accessible_pore_o2_over_gdl": (
+                    float(np.sum(vol_cl[acc_cl] * c_o2_cl[acc_cl]) / v_acc)
+                    if v_acc > 0.0
+                    else float("nan")
+                ),
+                "cl_accessible_gas_o2_over_gdl": (
+                    float(np.sum(gas_vol_cl[acc_cl] * c_o2_cl[acc_cl]) / v_acc_gas)
+                    if v_acc_gas > 0.0
                     else float("nan")
                 ),
                 "network_relative_diffusivity": d_raw,
@@ -164,7 +189,12 @@ def main() -> None:
     opts = SolverOptions(dt_max_s=1.0)
 
     print(f"1. Building CL ({args.n_cl} pores) + MPL ({args.n_mpl} pores) composite network...")
-    net = build_cl_mpl_composite(n_pores_cl=args.n_cl, n_pores_mpl=args.n_mpl, seed=args.seed)
+    net = build_cl_mpl_composite(
+        n_pores_cl=args.n_cl,
+        n_pores_mpl=args.n_mpl,
+        mpl_thickness_m=30.0e-6,
+        seed=args.seed,
+    )
 
     print("2. Running uncoupled 1D macroscale baseline...")
     res_unc = solve_macro(
@@ -177,17 +207,24 @@ def main() -> None:
         net,
         sat_levels=(0.0, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8),
         temperature_k=253.15,
+        pressure_pa=P_ATM,
+        ice_growth_rule="throat_plugging",
+        conductance_model="bosanquet_restricted",
+        tpb_model="volume_saturation",
+        tpb_kwargs={"beta_ice": 1.0, "beta_liquid": 0.0},
+        use_gibbs_thomson=True,
         compute_in_plane=False,
         save_snapshots=False,
+        d_mol_o2_fn=lambda t_k, p_pa: float(d_o2_power_law_huo2019(t_k, p_pa)),
     )
     table = homogenize_effective_properties(sweep, saturation_basis="cl")
-    # Match closure parity with online coupling (O2 diffusivity + ECSA only;
-    # avoid applying full-slab CL+MPL capillary breakthrough curves per-cell).
+    # Match closure and layer-scope parity with online coupling (cathode CL/MPL only).
     bundle = to_macro_closures(table, diffusivity_mode="relative_to_dry", include_capillary=False)
     res_off = solve_macro(
         preset,
         t_end_s=args.t_end,
-        overrides={**overrides, **bundle.closures},
+        overrides=overrides,
+        cathode_cl_mpl_closures=bundle.closures,
         protocol=protocol,
         solver_options=opts,
     )

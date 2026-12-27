@@ -53,6 +53,27 @@ def _voltage_rmse_mv(
     return float(np.sqrt(np.mean((vt - vr) ** 2)) * 1e3)
 
 
+def _voltage_integral_rmse_mv(
+    t_test: np.ndarray,
+    v_test: np.ndarray,
+    t_ref: np.ndarray,
+    v_ref: np.ndarray,
+) -> float:
+    """Exact L2 integral RMSE [mV] between two piecewise-linear voltage traces over their overlap."""
+    t_end = min(float(t_test[-1]), float(t_ref[-1]))
+    if t_end <= 0.0:
+        return 0.0
+    union = np.unique(np.concatenate([t_test[t_test <= t_end], t_ref[t_ref <= t_end], [0.0, t_end]]))
+    vt = np.interp(union, t_test, v_test)
+    vr = np.interp(union, t_ref, v_ref)
+    diff = (vt - vr) * 1.0e3
+    h = np.diff(union)
+    a = diff[:-1]
+    b = diff[1:]
+    mse = float(np.sum(h * (a * a + a * b + b * b) / 3.0)) / t_end
+    return float(np.sqrt(max(mse, 0.0)))
+
+
 def _first_time_below(time_s: np.ndarray, values: np.ndarray, threshold: float) -> float:
     """First output time at which ``values`` falls below ``threshold``; ``nan`` if never."""
     t = np.asarray(time_s, dtype=float)
@@ -78,7 +99,9 @@ def main() -> None:
     apply_nature_style(font_size=7.0, axes_linewidth=0.8)
 
     preset = "tajiri2007_minus20c_calibrated"
-    net = build_cl_mpl_composite(n_pores_cl=320, n_pores_mpl=480, seed=42)
+    net = build_cl_mpl_composite(
+        n_pores_cl=320, n_pores_mpl=480, mpl_thickness_m=30.0e-6, seed=42
+    )
     overrides = {"macro.lambda_init": 2.9}
     protocol = ConstantCurrent(1000.0)
     opts = SolverOptions(dt_max_s=1.0)
@@ -105,12 +128,14 @@ def main() -> None:
     t_ref = res_ref.macro_result.times_s
     v_ref = res_ref.macro_result.scalars["voltage_v"]
 
-    # 2. Time-step convergence sweep: explicit vs. Picard
+    # 2. Time-step convergence sweep: damped explicit (alpha=0.5), unrelaxed explicit (alpha=1.0), Picard
     print("2. Running time-step convergence sweep (dt = 0.5, 1.0, 2.0, 4.0 s)...")
     dt_vals = [0.5, 1.0, 2.0, 4.0]
     exp_runs = {}
+    exp_unrel_runs = {}
     pic_runs = {}
     exp_err = []
+    exp_unrel_err = []
     pic_err = []
     csv_rows: list[dict[str, object]] = []
 
@@ -125,6 +150,22 @@ def main() -> None:
                 coupling_mode="explicit_event",
                 dt_step_s=dt_s,
                 relax_alpha=0.5,
+                ice_trigger_tol=0.005,
+                zero_ice_calibration_mode="relative_to_dry",
+                solve_reactive_o2_diagnostic=False,
+            ),
+            solver_options=opts,
+        )
+        r_eu = run_online_coupled_cold_start(
+            preset,
+            net,
+            t_end_s=95.0,
+            overrides=overrides,
+            protocol=protocol,
+            coupling_config=OnlineCouplingConfig(
+                coupling_mode="explicit_event",
+                dt_step_s=dt_s,
+                relax_alpha=1.0,
                 ice_trigger_tol=0.005,
                 zero_ice_calibration_mode="relative_to_dry",
                 solve_reactive_o2_diagnostic=False,
@@ -151,35 +192,49 @@ def main() -> None:
         e_e = _voltage_rmse_mv(
             r_e.macro_result.times_s, r_e.macro_result.scalars["voltage_v"], t_ref, v_ref
         )
+        e_e_int = _voltage_integral_rmse_mv(
+            r_e.macro_result.times_s, r_e.macro_result.scalars["voltage_v"], t_ref, v_ref
+        )
+        e_eu = _voltage_rmse_mv(
+            r_eu.macro_result.times_s, r_eu.macro_result.scalars["voltage_v"], t_ref, v_ref
+        )
+        e_eu_int = _voltage_integral_rmse_mv(
+            r_eu.macro_result.times_s, r_eu.macro_result.scalars["voltage_v"], t_ref, v_ref
+        )
         e_p = _voltage_rmse_mv(
             r_p.macro_result.times_s, r_p.macro_result.scalars["voltage_v"], t_ref, v_ref
         )
+        e_p_int = _voltage_integral_rmse_mv(
+            r_p.macro_result.times_s, r_p.macro_result.scalars["voltage_v"], t_ref, v_ref
+        )
         exp_runs[dt_s] = r_e
+        exp_unrel_runs[dt_s] = r_eu
         pic_runs[dt_s] = r_p
         exp_err.append(e_e)
+        exp_unrel_err.append(e_eu)
         pic_err.append(e_p)
-        csv_rows.append(
-            {
-                "study": "dt_convergence",
-                "mode": "explicit_event",
-                "param": dt_s,
-                "rmse_mv": round(e_e, 4),
-                "stop_s": round(float(r_e.macro_result.termination.time_s), 3),
-                "pnm_calls": r_e.n_micro_updates,
-                "wall_s": round(r_e.wall_time_s, 3),
-            }
-        )
-        csv_rows.append(
-            {
-                "study": "dt_convergence",
-                "mode": "picard_tight",
-                "param": dt_s,
-                "rmse_mv": round(e_p, 4),
-                "stop_s": round(float(r_p.macro_result.termination.time_s), 3),
-                "pnm_calls": r_p.n_micro_updates,
-                "wall_s": round(r_p.wall_time_s, 3),
-            }
-        )
+        for mode_lbl, r_cur, err_s, err_i in (
+            ("explicit_event_alpha05", r_e, e_e, e_e_int),
+            ("explicit_event_alpha10", r_eu, e_eu, e_eu_int),
+            ("picard_tight", r_p, e_p, e_p_int),
+        ):
+            dts_actual = np.diff(r_cur.macro_result.times_s)
+            n_nominal = int(np.sum(np.abs(dts_actual - dt_s) <= 1e-6))
+            csv_rows.append(
+                {
+                    "study": "dt_convergence",
+                    "mode": mode_lbl,
+                    "param": dt_s,
+                    "rmse_mv": round(err_s, 4),
+                    "integral_rmse_mv": round(err_i, 4),
+                    "stop_s": round(float(r_cur.macro_result.termination.time_s), 3),
+                    "pnm_calls": r_cur.n_micro_updates,
+                    "wall_s": round(r_cur.wall_time_s, 3),
+                    "backoffs": r_cur.n_picard_backoffs,
+                    "n_steps": int(dts_actual.size),
+                    "n_nominal_dt_steps": n_nominal,
+                }
+            )
 
     # 3. Pareto sweep across trigger tolerance (explicit) & Picard step sizes
     print("3. Sweeping Pareto accuracy-cost trade-off...")
@@ -275,9 +330,13 @@ def main() -> None:
                 "mode",
                 "param",
                 "rmse_mv",
+                "integral_rmse_mv",
                 "stop_s",
                 "pnm_calls",
                 "wall_s",
+                "backoffs",
+                "n_steps",
+                "n_nominal_dt_steps",
                 "metric",
                 "value",
             ],
@@ -303,9 +362,18 @@ def main() -> None:
         exp_err,
         "--s",
         color=NATURE_PALETTE["vermilion"],
-        lw=1.4,
+        lw=1.3,
+        ms=3.8,
+        label=r"Online explicit ($\alpha = 0.5$)",
+    )
+    ax_a.plot(
+        dt_vals,
+        exp_unrel_err,
+        ":^",
+        color=NATURE_PALETTE["amber"],
+        lw=1.35,
         ms=4.0,
-        label="Online explicit (operator splitting)",
+        label=r"Online explicit ($\alpha = 1.0$, unrelaxed)",
     )
     ax_a.plot(
         dt_vals,
@@ -373,9 +441,18 @@ def main() -> None:
         [p[3] for p in pareto_exp],
         "--s",
         color=NATURE_PALETTE["vermilion"],
-        lw=1.35,
-        ms=4.0,
-        label=r"Explicit ($\Delta s_{\mathrm{ice}}$ trigger sweep)",
+        lw=1.3,
+        ms=3.8,
+        label=r"Explicit ($\alpha=0.5$, trigger sweep)",
+    )
+    ax_c.plot(
+        [exp_unrel_runs[d].n_micro_updates for d in dt_vals],
+        exp_unrel_err,
+        ":^",
+        color=NATURE_PALETTE["amber"],
+        lw=1.3,
+        ms=3.8,
+        label=r"Explicit ($\alpha=1.0$, $\Delta t$ sweep)",
     )
     ax_c.plot(
         [p[1] for p in pareto_pic],
@@ -386,17 +463,18 @@ def main() -> None:
         ms=4.2,
         label=r"Picard tight ($\Delta t$ sweep)",
     )
-    for tag, calls, _, err in pareto_exp:
+    exp_offsets = [(5, -9), (4, 6), (5, 5), (5, 3)]
+    for (tag, calls, _, err), off in zip(pareto_exp, exp_offsets, strict=True):
         ax_c.annotate(
             tag,
             (calls, err),
             textcoords="offset points",
-            xytext=(4, 5),
+            xytext=off,
             ha="left",
             fontsize=5.2,
             color=NATURE_PALETTE["vermilion"],
         )
-    pic_offsets = [(-2, 6), (0, 6), (10, 6), (-12, 6)]
+    pic_offsets = [(-2, 6), (0, 6), (16, 8), (-14, 8)]
     for (tag, calls, _, err), off in zip(pareto_pic, pic_offsets, strict=True):
         ax_c.annotate(
             tag,

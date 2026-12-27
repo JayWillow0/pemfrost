@@ -37,6 +37,8 @@ from pemfrost.micro import (
     run_dynamic_pnm,
     run_mode_a_sweep,
 )
+from pemfrost.physics.constants import P_ATM
+from pemfrost.physics.transport import d_o2_power_law_huo2019
 from pemfrost.viz import NATURE_DOUBLE_COL_IN, NATURE_PALETTE, apply_nature_style
 
 
@@ -120,7 +122,7 @@ def main() -> None:
     # Panel c: Framework-wide conservation residuals across all 5 modes
     # ------------------------------------------------------------------
     print("3. Auditing conservation residuals across all 5 simulation modes...")
-    net_c = build_cl_mpl_composite(n_pores_cl=400, n_pores_mpl=600, seed=42)
+    net_c = build_cl_mpl_composite(n_pores_cl=400, n_pores_mpl=600, mpl_thickness_m=30.0e-6, seed=42)
     r_macro = solve_macro(
         "tajiri2007_minus20c_calibrated",
         t_end_s=30.0,
@@ -132,8 +134,15 @@ def main() -> None:
         net_c,
         sat_levels=(0.0, 0.15, 0.35, 0.55, 0.75),
         temperature_k=253.15,
+        pressure_pa=P_ATM,
+        ice_growth_rule="throat_plugging",
+        conductance_model="bosanquet_restricted",
+        tpb_model="volume_saturation",
+        tpb_kwargs={"beta_ice": 1.0, "beta_liquid": 0.0},
+        use_gibbs_thomson=True,
         compute_in_plane=False,
         save_snapshots=False,
+        d_mol_o2_fn=lambda t_k, p_pa: float(d_o2_power_law_huo2019(t_k, p_pa)),
     )
     bundle_off = to_macro_closures(
         homogenize_effective_properties(sw_off, saturation_basis="cl"),
@@ -142,7 +151,8 @@ def main() -> None:
     r_offline = solve_macro(
         "tajiri2007_minus20c_calibrated",
         t_end_s=30.0,
-        overrides={"macro.lambda_init": 2.9, **bundle_off.closures},
+        overrides={"macro.lambda_init": 2.9},
+        cathode_cl_mpl_closures=bundle_off.closures,
         protocol=ConstantCurrent(1000.0),
         solver_options=opts_grid,
     )

@@ -40,12 +40,25 @@ import numpy as np
 
 from pemfrost.bridge import (
     OnlineCouplingConfig,
+    OnlineMacroMicroCoupler,
     homogenize_effective_properties,
+    pava_isotonic,
     run_online_coupled_cold_start,
     to_macro_closures,
 )
-from pemfrost.macro import ConstantCurrent, PiecewiseProfile, SolverOptions, solve_macro
+from pemfrost.core import ops
+from pemfrost.core.tabulated import Tabulated1D
+from pemfrost.macro import (
+    ConstantCurrent,
+    LayerStack,
+    MacroModel,
+    PiecewiseProfile,
+    SolverOptions,
+    solve_macro,
+)
 from pemfrost.micro import build_cl_mpl_composite, run_mode_a_sweep
+from pemfrost.physics.constants import P_ATM
+from pemfrost.physics.transport import d_o2_power_law_huo2019
 from pemfrost.viz import NATURE_DOUBLE_COL_IN, NATURE_PALETTE, apply_nature_style
 
 # Dense global saturation schedule resolving CL ice saturation across [0, 1]
@@ -78,20 +91,94 @@ def _import_plt():
 
 
 def _build_strict_parity_offline_bundle(network, *, temperature_k: float = 253.15):
-    """Build a dense offline PCHIP closure bundle with exact micro-closure parity."""
+    """Build a dense Mode A offline PCHIP bundle matching pressure, beta_ice, and d_mol_o2."""
     sweep = run_mode_a_sweep(
         network,
         sat_levels=SAT_LEVELS_DENSE,
         temperature_k=temperature_k,
+        pressure_pa=P_ATM,
         ice_growth_rule="throat_plugging",
         conductance_model="bosanquet_restricted",
         tpb_model="volume_saturation",
+        tpb_kwargs={"beta_ice": 1.0, "beta_liquid": 0.0},
         use_gibbs_thomson=True,
         compute_in_plane=False,
         save_snapshots=False,
+        d_mol_o2_fn=lambda t_k, p_pa: float(d_o2_power_law_huo2019(t_k, p_pa)),
     )
     table = homogenize_effective_properties(sweep, saturation_basis="cl", n_grid=51)
     return to_macro_closures(table, diffusivity_mode="relative_to_dry", include_capillary=False)
+
+
+def _build_local_allocator_closures(
+    network,
+    preset: str,
+    online_cfg: OnlineCouplingConfig,
+    *,
+    temperature_k: float = 253.15,
+    min_diffusivity_factor: float = 1.0e-5,
+    min_ecsa_factor: float = 1.0e-4,
+) -> tuple[dict[str, object], Tabulated1D]:
+    """Build a cell-local 1D lookup using the exact online allocator under uniform CL saturation.
+
+    Isolates spatial non-locality by sharing the identical large-pore-first allocator,
+    Dirichlet decomposition, pressure, ``beta_ice``, and ``d_mol_o2`` with online coupling.
+    """
+    model = MacroModel(preset, overrides={"macro.lambda_init": 2.9})
+    coupler = OnlineMacroMicroCoupler(model, network, coupling_config=online_cfg)
+    sm = coupler.slice_map
+    s_grid = np.linspace(0.0, 0.98, 25)
+    t_vec = np.full(sm.n_slices, temperature_k, dtype=float)
+    p_vec = np.full(sm.n_slices, P_ATM, dtype=float)
+    sl_vec = np.zeros(sm.n_slices, dtype=float)
+    eta_vec = np.full(sm.n_ccl_slices, -0.45, dtype=float)
+
+    d_vals = np.zeros_like(s_grid)
+    f_vals = np.zeros_like(s_grid)
+    d_dry = 0.0
+    for idx, s_val in enumerate(s_grid):
+        si_vec = np.zeros(sm.n_slices, dtype=float)
+        si_vec[: sm.n_ccl_slices] = float(s_val)
+        _, f_raw, d_glob, _, _ = coupler._evaluate_micro_raw(
+            t_slice=t_vec,
+            p_slice=p_vec,
+            s_l_slice=sl_vec,
+            s_i_slice=si_vec,
+            eta_ccl_slice=eta_vec,
+            c_o2_gdl_mpl=10.0,
+            solve_reactive=False,
+        )
+        if idx == 0:
+            d_dry = max(float(d_glob), 1e-30)
+        d_vals[idx] = float(d_glob) / d_dry
+        f_vals[idx] = float(np.mean(f_raw))
+
+    y_d = np.maximum(pava_isotonic(d_vals, increasing=False), min_diffusivity_factor)
+    y_f = np.clip(pava_isotonic(f_vals, increasing=False), min_ecsa_factor, 1.0)
+    tab_d = Tabulated1D(
+        x=s_grid, y=y_d, interp="pchip", extrapolate="clamp", name="local_alloc_d"
+    )
+    tab_f = Tabulated1D(
+        x=s_grid, y=y_f, interp="pchip", extrapolate="clamp", name="local_alloc_ecsa"
+    )
+
+    def _d_fn(eps, s_l, s_i, r_pore_m=None, params=None):
+        s_tot = ops.clip(ops.maximum(s_l, 0.0) + ops.maximum(s_i, 0.0), 0.0, 1.0)
+        return ops.power(ops.smooth_pos(eps, 1.0e-6), 1.5) * ops.maximum(
+            tab_d(s_tot), min_diffusivity_factor
+        )
+
+    def _f_fn(s_i, s_l=0.0, params=None):
+        s_clamped = ops.clip(ops.maximum(s_i, 0.0), 0.0, 1.0)
+        return ops.clip(tab_f(s_clamped), min_ecsa_factor, 1.0)
+
+    return (
+        {
+            "gas.effective_diffusivity_factor": _d_fn,
+            "electrochem.ecsa_availability": _f_fn,
+        },
+        tab_d,
+    )
 
 
 def _voltage_discrepancy_mv(res_off, res_on) -> tuple[float, float]:
@@ -113,15 +200,20 @@ METRICS_FIELDNAMES: tuple[str, ...] = (
     "case",
     "t_offline_s",
     "status_offline",
+    "t_local_alloc_s",
+    "status_local_alloc",
     "t_online_s",
     "status_online",
     "dt_online_minus_offline_s",
+    "dt_online_minus_local_alloc_s",
     "voltage_rmse_mv",
+    "rmse_local_alloc_mv",
     "max_voltage_diff_mv",
     "max_ccl_ice_gradient",
     "mode_flip",
     "t_uncoupled_s",
     "status_uncoupled",
+    "uncoupled_rmse_mv",
 )
 
 
@@ -191,7 +283,7 @@ def cutoff_annotation(
             "so the panel c cutoff annotation has no basis in the data."
         )
     temperature = float(np.interp(t_cut, time_s, temperature_c))
-    return t_cut, f"False offline\ncutoff at {temperature:.1f} °C"
+    return t_cut, f"Mode A lookup\n1% cutoff ({temperature:.1f} °C)"
 
 
 def shadowing_annotation(
@@ -249,11 +341,17 @@ def main() -> None:
         solve_reactive_o2_diagnostic=False,
     )
 
-    print("1. Building composite CL+MPL networks (Z = 6 and Z = 4) and parity offline tables...")
-    net_z6 = build_cl_mpl_composite(n_pores_cl=350, n_pores_mpl=500, mean_coordination=6.0, seed=42)
-    net_z4 = build_cl_mpl_composite(n_pores_cl=350, n_pores_mpl=500, mean_coordination=4.0, seed=42)
+    print("1. Building composite CL+MPL networks (Z = 6 and Z = 4, 30 um MPL) and parity tables...")
+    net_z6 = build_cl_mpl_composite(
+        n_pores_cl=350, n_pores_mpl=500, mpl_thickness_m=30.0e-6, mean_coordination=6.0, seed=42
+    )
+    net_z4 = build_cl_mpl_composite(
+        n_pores_cl=350, n_pores_mpl=500, mpl_thickness_m=30.0e-6, mean_coordination=4.0, seed=42
+    )
     bundle_z6 = _build_strict_parity_offline_bundle(net_z6, temperature_k=253.15)
     bundle_z4 = _build_strict_parity_offline_bundle(net_z4, temperature_k=253.15)
+    local_z6, _ = _build_local_allocator_closures(net_z6, preset, online_cfg, temperature_k=253.15)
+    local_z4, _ = _build_local_allocator_closures(net_z4, preset, online_cfg, temperature_k=253.15)
 
     step_low_high = PiecewiseProfile(
         times_s=(0.0, 24.0, 26.0, 100.0),
@@ -330,12 +428,22 @@ def main() -> None:
     slice_audit: dict[str, dict[str, np.ndarray]] = {}
     csv_rows: list[dict[str, object]] = []
 
-    print("2. Running strict-parity offline vs. online Picard pairs across 6 regimes...")
+    print("2. Running cathode-scoped Mode A offline, local-allocator, and online Picard triplets...")
+    local_map = {id(net_z6): local_z6, id(net_z4): local_z4}
     for key, label, net, bundle, proto, ov, t_end in case_specs:
         res_off = solve_macro(
             preset,
             t_end_s=t_end,
-            overrides={**ov, **bundle.closures},
+            overrides=ov,
+            cathode_cl_mpl_closures=bundle.closures,
+            protocol=proto,
+            solver_options=opts,
+        )
+        res_loc = solve_macro(
+            preset,
+            t_end_s=t_end,
+            overrides=ov,
+            cathode_cl_mpl_closures=local_map[id(net)],
             protocol=proto,
             solver_options=opts,
         )
@@ -350,17 +458,28 @@ def main() -> None:
         )
         m_on = res_on.macro_result
         rmse_mv, max_dv_mv = _voltage_discrepancy_mv(res_off, m_on)
+        rmse_loc_mv, _ = _voltage_discrepancy_mv(res_loc, m_on)
         ccl = list(res_on.slice_map.ccl_cell_indices)
         si_ccl = m_on.fields["s_i_all"][:, ccl]
         max_dsi = float(np.max(np.max(si_ccl, axis=1) - np.min(si_ccl, axis=1)))
 
-        # Panel c time series: in-step slice diffusivities against the cell-local lookup
+        # Panel c time series: in-step slice diffusivities, counterfactual lookup on online state,
+        # and actual applied lookup along the offline trajectory (using s_i + s_l).
         lookup = bundle.tabulated["gas.effective_diffusivity_factor"]
         d_on_rel = res_on.d_o2_rel_history[:, : len(ccl)] / np.maximum(
             res_on.d_o2_rel_history[0, : len(ccl)], 1.0e-12
         )
+        t_on = np.asarray(m_on.times_s, dtype=float)
+        t_off = np.asarray(res_off.times_s, dtype=float)
+        s_tot_off_iface = res_off.fields["s_i_all"][:, ccl[-1]] + res_off.fields["s_l_all"][:, ccl[-1]]
+        d_off_actual_iface_raw = np.asarray(
+            [float(lookup(float(np.clip(v, 0.0, 1.0)))) for v in s_tot_off_iface], dtype=float
+        )
+        d_off_actual_on_grid = np.interp(
+            t_on, t_off, d_off_actual_iface_raw, right=float(d_off_actual_iface_raw[-1])
+        )
         slice_audit[key] = {
-            "time_s": np.asarray(m_on.times_s, dtype=float),
+            "time_s": t_on,
             "si_mem": si_ccl[:, 0],
             "si_iface": si_ccl[:, -1],
             "d_online_mem": d_on_rel[:, 0],
@@ -371,19 +490,24 @@ def main() -> None:
             "d_offline_iface": np.asarray(
                 [float(lookup(float(v))) for v in si_ccl[:, -1]], dtype=float
             ),
+            "d_offline_actual_iface": d_off_actual_on_grid,
             "temp_iface_c": m_on.fields["T_all"][:, ccl[-1]] - 273.15,
             "mean_temp_c": m_on.scalars["mean_temp_k"] - 273.15,
         }
         dt_s = float(m_on.termination.time_s - res_off.termination.time_s)
+        dt_loc_s = float(m_on.termination.time_s - res_loc.termination.time_s)
         mode_flip = res_off.termination.status != m_on.termination.status
 
         results[key] = {
             "label": label,
             "res_off": res_off,
+            "res_loc": res_loc,
             "res_on": res_on,
             "bundle": bundle,
             "dt_s": dt_s,
+            "dt_loc_s": dt_loc_s,
             "rmse_mv": rmse_mv,
+            "rmse_loc_mv": rmse_loc_mv,
             "max_dv_mv": max_dv_mv,
             "max_dsi": max_dsi,
             "mode_flip": mode_flip,
@@ -393,22 +517,27 @@ def main() -> None:
                 "case": key,
                 "t_offline_s": round(float(res_off.termination.time_s), 2),
                 "status_offline": res_off.termination.status,
+                "t_local_alloc_s": round(float(res_loc.termination.time_s), 2),
+                "status_local_alloc": res_loc.termination.status,
                 "t_online_s": round(float(m_on.termination.time_s), 2),
                 "status_online": m_on.termination.status,
                 "dt_online_minus_offline_s": round(dt_s, 2),
+                "dt_online_minus_local_alloc_s": round(dt_loc_s, 2),
                 "voltage_rmse_mv": round(rmse_mv, 2),
+                "rmse_local_alloc_mv": round(rmse_loc_mv, 2),
                 "max_voltage_diff_mv": round(max_dv_mv, 2),
                 "max_ccl_ice_gradient": round(max_dsi, 4),
                 "mode_flip": mode_flip,
             }
         )
         print(
-            f"   {key:18s}: off={res_off.termination.time_s:5.1f}s ({res_off.termination.status:20s}) | "
-            f"on={m_on.termination.time_s:5.1f}s ({m_on.termination.status:20s}) | "
-            f"dt={dt_s:+5.1f}s | RMSE={rmse_mv:4.1f}mV | maxdV={max_dv_mv:5.1f}mV | dSi={max_dsi:.3f}"
+            f"   {key:18s}: off={res_off.termination.time_s:5.2f}s ({res_off.termination.status:18s}) | "
+            f"loc={res_loc.termination.time_s:5.2f}s | "
+            f"on={m_on.termination.time_s:5.2f}s ({m_on.termination.status:18s}) | "
+            f"dt={dt_s:+5.2f}s | RMSE={rmse_mv:4.1f}mV | maxdV={max_dv_mv:5.1f}mV"
         )
 
-    # Also compute uncoupled Bruggeman reference for panel a
+    # Also compute uncoupled Bruggeman references for panel a and constant-load Table 5
     res_unc_a = solve_macro(
         preset,
         t_end_s=70.0,
@@ -416,10 +545,92 @@ def main() -> None:
         protocol=step_med_high,
         solver_options=opts,
     )
+    res_unc_const = solve_macro(
+        preset,
+        t_end_s=100.0,
+        overrides={"macro.lambda_init": 2.9},
+        protocol=ConstantCurrent(1000.0),
+        solver_options=opts,
+    )
+    rmse_unc_const, _ = _voltage_discrepancy_mv(
+        res_unc_const, results["const_010_z6"]["res_on"].macro_result
+    )
     for row in csv_rows:
         if row["case"] == "step_010_030_z4":
             row["t_uncoupled_s"] = round(float(res_unc_a.termination.time_s), 2)
             row["status_uncoupled"] = res_unc_a.termination.status
+        elif row["case"] == "const_010_z6":
+            row["t_uncoupled_s"] = round(float(res_unc_const.termination.time_s), 2)
+            row["status_uncoupled"] = res_unc_const.termination.status
+            row["uncoupled_rmse_mv"] = round(rmse_unc_const, 2)
+
+    # Grid-refinement robustness check (26-cell graded CL stack) on the two mode-reversal cases
+    print("3. Running 26-cell graded-CL grid refinement check on mode-reversal cases...")
+    base_stack = LayerStack.huo2019_mea()
+    from dataclasses import replace
+
+    graded_layers = [
+        replace(ly, n_cells=4, grading="to_right", grading_ratio=2.5)
+        if ly.name in ("a_cl", "c_cl")
+        else (replace(ly, n_cells=3) if ly.name in ("a_mpl", "c_mpl", "mem") else ly)
+        for ly in base_stack.layers
+    ]
+    graded_stack = LayerStack(graded_layers)
+    grid_rows: list[dict[str, object]] = []
+    for g_key, net_g, bundle_g, proto_g, ov_g, t_end_g in (
+        ("step_005_025_z4", net_z4, bundle_z4, step_low_high, {"macro.lambda_init": 2.9}, 80.0),
+        (
+            "thermal_m8c_z6",
+            net_z6,
+            bundle_z6,
+            ConstantCurrent(2000.0),
+            {"macro.lambda_init": 4.0, "macro.t_init": 265.15, "macro.t_ambient": 265.15},
+            80.0,
+        ),
+    ):
+        r_off_g = solve_macro(
+            preset,
+            t_end_s=t_end_g,
+            overrides=ov_g,
+            stack=graded_stack,
+            cathode_cl_mpl_closures=bundle_g.closures,
+            protocol=proto_g,
+            solver_options=opts,
+        )
+        r_on_g = run_online_coupled_cold_start(
+            preset,
+            net_g,
+            t_end_s=t_end_g,
+            overrides=ov_g,
+            stack=graded_stack,
+            protocol=proto_g,
+            coupling_config=online_cfg,
+            solver_options=opts,
+        ).macro_result
+        grid_rows.append(
+            {
+                "case": g_key,
+                "n_cells": graded_stack.n_cells,
+                "t_offline_s": round(float(r_off_g.termination.time_s), 2),
+                "status_offline": r_off_g.termination.status,
+                "t_online_s": round(float(r_on_g.termination.time_s), 2),
+                "status_online": r_on_g.termination.status,
+                "dt_online_minus_offline_s": round(
+                    float(r_on_g.termination.time_s - r_off_g.termination.time_s), 2
+                ),
+                "mode_flip": r_off_g.termination.status != r_on_g.termination.status,
+            }
+        )
+        print(
+            f"   [grid {graded_stack.n_cells} cells] {g_key}: "
+            f"off={r_off_g.termination.time_s:.2f}s ({r_off_g.termination.status}) | "
+            f"on={r_on_g.termination.time_s:.2f}s ({r_on_g.termination.status})"
+        )
+    grid_csv = out_png.with_name(f"{out_png.stem}_grid_check.csv")
+    with grid_csv.open("w", newline="", encoding="utf-8") as f:
+        gw = csv.DictWriter(f, fieldnames=list(grid_rows[0].keys()))
+        gw.writeheader()
+        gw.writerows(grid_rows)
 
     write_metrics_csv(out_csv, csv_rows)
 
@@ -539,7 +750,15 @@ def main() -> None:
         color=NATURE_PALETTE["vermilion"],
         linestyle="--",
         lw=1.45,
-        label=f"Offline table @ $-20\\ ^\\circ$C ({r_off_b.termination.time_s:.1f} s, VC)",
+        label=f"Offline Mode A table ({r_off_b.termination.time_s:.1f} s, VC)",
+    )
+    ax_b.plot(
+        cb["res_loc"].times_s,
+        cb["res_loc"].scalars["voltage_v"],
+        color=NATURE_PALETTE["teal_open"],
+        linestyle=":",
+        lw=1.35,
+        label=f"Local-allocator table ({cb['res_loc'].termination.time_s:.1f} s)",
     )
     ax_b.plot(
         r_on_b.times_s,
@@ -547,7 +766,7 @@ def main() -> None:
         color=NATURE_PALETTE["blue_main"],
         linestyle="-",
         lw=1.65,
-        label=f"Online Picard dynamic $T_f(r)$ ({r_on_b.termination.time_s:.1f} s, PB)",
+        label=f"Online Picard 3D ({r_on_b.termination.time_s:.1f} s, PB)",
     )
     idx_pk = int(np.argmax(np.abs(v_on_b - v_off_b)))
     ax_b.annotate(
@@ -565,7 +784,7 @@ def main() -> None:
     ax_b.set_xlabel("Time (s)")
     ax_b.set_ylabel("Cell voltage (V)")
     ax_b.set_title(
-        r"Non-uniform freezing & thermal shift ($T_0 = -8\ ^\circ$C)",
+        r"Warm start & occupancy-path divergence ($T_0 = -8\ ^\circ$C)",
         fontsize=7.0,
         loc="left",
         pad=4.0,
@@ -623,12 +842,21 @@ def main() -> None:
         linestyle="--",
         lw=1.15,
         alpha=0.85,
-        label="MPL-side CL — offline local",
+        label="MPL-side CL — Mode A lookup (online $s_i$)",
+    )
+    ax_c.plot(
+        t_c,
+        series_b["d_offline_actual_iface"],
+        color=NATURE_PALETTE["amber"],
+        linestyle=":",
+        lw=1.2,
+        alpha=0.9,
+        label="MPL-side CL — actual offline ($s_i + s_l$)",
     )
     ax_c.annotate(
         shadow_label,
         xy=(t_shadow, d_online_shadow),
-        xytext=(max(t_shadow - 4.5, 31.0), 0.88),
+        xytext=(15.5, 0.72),
         fontsize=4.8,
         color=NATURE_PALETTE["blue_main"],
         ha="center",
@@ -707,8 +935,8 @@ def main() -> None:
     ax_d.set_yticks(y_pos)
     ax_d.set_yticklabels(labels_d, fontsize=5.8)
     ax_d.invert_yaxis()
-    x_min_d = min(-10.8, min(dts_d) - 1.2)
-    ax_d.set_xlim(x_min_d, 10.8)
+    x_span = max(2.8, max(abs(v) for v in dts_d) + 1.2)
+    ax_d.set_xlim(-x_span, x_span + 2.4)
     ax_d.set_xlabel(r"Runtime bias $t_{\mathrm{online}} - t_{\mathrm{offline}}$ (s)")
     ax_d.set_title(
         "Sign-reversing offline bias across regimes (*mode flip)",

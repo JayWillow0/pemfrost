@@ -1,27 +1,39 @@
 panel,case,metric_1,metric_2,note,cl_slice_d_rel_dry_min,cl_slice_d_rel_dry_max,picard_backoffs
-a_coordination,Z=4.0,28.25,2.08,mean_stop_s / sd_stop_s (n=3),,,
-a_coordination,Z=6.0,34.09,0.95,mean_stop_s / sd_stop_s (n=3),,,
-a_coordination,Z=8.0,37.55,0.81,mean_stop_s / sd_stop_s (n=3),,,
-b_porosity_topology,$\varepsilon_{\mathrm{CL}} = 0.30$ (dense CL),39.24,0.3,event:voltage_cutoff,,,
-b_porosity_topology,$\varepsilon_{\mathrm{CL}} = 0.40$ (baseline backbone),43.77,0.3,event:voltage_cutoff,,,
-b_porosity_topology,$\varepsilon_{\mathrm{CL}} = 0.50$ (open CL),47.86,0.3,event:voltage_cutoff,,,
-b_porosity_topology,$\varepsilon_{\mathrm{CL}} = 0.40$ (random k-NN),30.31,0.2998,event:voltage_cutoff,,,
-c_current_divergence,I=1000_A_m2,90.32,78.06,bruggeman_stop_s / online_picard_stop_s,0.0102,0.0195,20
-c_current_divergence,I=2000_A_m2,46.98,39.24,bruggeman_stop_s / online_picard_stop_s,0.0102,0.0195,15
-c_current_divergence,I=3000_A_m2,34.88,28.0,bruggeman_stop_s / online_picard_stop_s,0.0102,0.0195,0
+a_coordination_seed,Z=4.0_seed=41,26.115,0.2893,event:voltage_cutoff; deg_CL=3.61; deg_MPL=3.84; n_iface=63,,,1
+a_coordination_seed,Z=4.0_seed=42,25.87,0.3,event:voltage_cutoff; deg_CL=3.56; deg_MPL=3.85; n_iface=70,,,12
+a_coordination_seed,Z=4.0_seed=43,30.173,0.3,event:voltage_cutoff; deg_CL=3.64; deg_MPL=3.81; n_iface=51,,,11
+a_coordination,Z=4.0,27.39,2.42,mean_stop_s / sd_stop_s (n=3 composite-network target Z),,,
+a_coordination_seed,Z=6.0_seed=41,34.239,0.3,event:voltage_cutoff; deg_CL=5.64; deg_MPL=5.02; n_iface=96,,,3
+a_coordination_seed,Z=6.0_seed=42,34.442,0.3,event:voltage_cutoff; deg_CL=5.72; deg_MPL=5.02; n_iface=106,,,14
+a_coordination_seed,Z=6.0_seed=43,34.749,0.291,event:voltage_cutoff; deg_CL=5.71; deg_MPL=4.99; n_iface=86,,,14
+a_coordination,Z=6.0,34.48,0.26,mean_stop_s / sd_stop_s (n=3 composite-network target Z),,,
+a_coordination_seed,Z=8.0_seed=41,38.02,0.3,event:voltage_cutoff; deg_CL=7.60; deg_MPL=6.09; n_iface=127,,,18
+a_coordination_seed,Z=8.0_seed=42,37.913,0.3,event:voltage_cutoff; deg_CL=7.80; deg_MPL=6.23; n_iface=150,,,9
+a_coordination_seed,Z=8.0_seed=43,36.544,0.2635,event:voltage_cutoff; deg_CL=7.85; deg_MPL=6.09; n_iface=124,,,9
+a_coordination,Z=8.0,37.49,0.82,mean_stop_s / sd_stop_s (n=3 composite-network target Z),,,
+b_porosity_topology,$\varepsilon_{\mathrm{CL}} = 0.30$ (dense CL),38.78,0.3,event:voltage_cutoff,,,18
+b_porosity_topology,"$\varepsilon_{\mathrm{CL}} = 0.40$ (backbone, seed 42)",43.24,0.3,event:voltage_cutoff,,,18
+b_porosity_topology,$\varepsilon_{\mathrm{CL}} = 0.50$ (open CL),47.24,0.3,event:voltage_cutoff,,,17
+b_paired_topology_seed,eps040_seed=41,45.83,45.33,pct_shift=-1.09%; deg_CL=5.60->5.25; deg_MPL=4.99; n_iface=105; status=event:voltage_cutoff/event:voltage_cutoff,,,14
+b_paired_topology_seed,eps040_seed=42,43.236,38.342,pct_shift=-11.32%; deg_CL=5.68->5.16; deg_MPL=5.03; n_iface=76; status=event:voltage_cutoff/event:voltage_cutoff,,,2
+b_paired_topology_seed,eps040_seed=43,49.51,44.197,pct_shift=-10.73%; deg_CL=5.69->5.31; deg_MPL=5.06; n_iface=90; status=event:voltage_cutoff/event:voltage_cutoff,,,2
+b_paired_topology_summary,eps040_frozen_mpl_n3,-7.71,5.74,mean_pct_shift / sd_pct_shift; bb=46.19+/-3.15s; knn=42.62+/-3.75s,,,
+c_current_divergence,I=1000_A_m2,90.32,77.85,bruggeman_stop_s / online_picard_stop_s,0.0098,0.0208,20
+c_current_divergence,I=2000_A_m2,46.98,38.81,bruggeman_stop_s / online_picard_stop_s,0.0098,0.0208,19
+c_current_divergence,I=3000_A_m2,34.88,28.2,bruggeman_stop_s / online_picard_stop_s,0.0098,0.0208,0
 d_operating_map,T=-10C_lam=2.5,120.0,-7.2,completed,,,
 d_operating_map,T=-10C_lam=2.9,120.0,-7.24,completed,,,
 d_operating_map,T=-10C_lam=3.4,120.0,-7.28,completed,,,
 d_operating_map,T=-10C_lam=4.5,120.0,-7.33,completed,,,
-d_operating_map,T=-15C_lam=2.5,120.0,-11.84,completed,,,
+d_operating_map,T=-15C_lam=2.5,120.0,-11.83,completed,,,
 d_operating_map,T=-15C_lam=2.9,120.0,-11.84,completed,,,
-d_operating_map,T=-15C_lam=3.4,116.57,-11.84,event:pore_blockage,,,
-d_operating_map,T=-15C_lam=4.5,95.21,-11.92,event:pore_blockage,,,
-d_operating_map,T=-20C_lam=2.5,95.3,-16.5,event:pore_blockage,,,
-d_operating_map,T=-20C_lam=2.9,88.62,-16.54,event:pore_blockage,,,
-d_operating_map,T=-20C_lam=3.4,81.4,-16.6,event:pore_blockage,,,
-d_operating_map,T=-20C_lam=4.5,68.69,-16.73,event:pore_blockage,,,
-d_operating_map,T=-25C_lam=2.5,75.33,-21.34,event:pore_blockage,,,
-d_operating_map,T=-25C_lam=2.9,70.47,-21.4,event:pore_blockage,,,
-d_operating_map,T=-25C_lam=3.4,64.74,-21.49,event:pore_blockage,,,
-d_operating_map,T=-25C_lam=4.5,54.53,-21.69,event:pore_blockage,,,
+d_operating_map,T=-15C_lam=3.4,116.45,-11.84,event:pore_blockage,,,
+d_operating_map,T=-15C_lam=4.5,95.14,-11.92,event:pore_blockage,,,
+d_operating_map,T=-20C_lam=2.5,95.24,-16.5,event:pore_blockage,,,
+d_operating_map,T=-20C_lam=2.9,88.55,-16.54,event:pore_blockage,,,
+d_operating_map,T=-20C_lam=3.4,81.32,-16.6,event:pore_blockage,,,
+d_operating_map,T=-20C_lam=4.5,68.65,-16.72,event:pore_blockage,,,
+d_operating_map,T=-25C_lam=2.5,75.3,-21.33,event:pore_blockage,,,
+d_operating_map,T=-25C_lam=2.9,70.45,-21.4,event:pore_blockage,,,
+d_operating_map,T=-25C_lam=3.4,64.71,-21.48,event:pore_blockage,,,
+d_operating_map,T=-25C_lam=4.5,54.5,-21.69,event:pore_blockage,,,
