@@ -30,6 +30,7 @@ class AblationCaseResult:
     energy_rel_residual: float
     charge_rel_residual: float
     wall_time_s: float
+    max_species_rel_residual: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -147,6 +148,7 @@ def run_macro_ablation_suite(
                 energy_rel_residual=res.budget.energy_rel_residual,
                 charge_rel_residual=res.budget.charge_rel_residual,
                 wall_time_s=res.wall_time_s,
+                max_species_rel_residual=max(res.budget.species_rel_residuals.values()),
             )
         )
     return results

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,8 +20,80 @@ from pemfrost.core.manifest import (
     TerminationInfo,
     array_sha256,
 )
+from pemfrost.core.tabulated import Tabulated1D, Tabulated2D
 from pemfrost.macro.events import EventSpec
 from pemfrost.macro.model import MacroModel
+
+
+def _eval_event_indicator(
+    event: EventSpec,
+    diag: dict[str, Any],
+    *,
+    context: str,
+) -> float:
+    """Evaluate an event indicator and reject non-finite values explicitly."""
+    g = float(event.indicator(diag))
+    if not math.isfinite(g):
+        raise SolverConvergenceError(
+            f"Non-finite event indicator for '{event.name}' {context}: {g!r}."
+        )
+    return g
+
+
+def _fingerprint_cathode_closures(
+    closures_map: Mapping[str, Any],
+    params: Any,
+) -> dict[str, Any]:
+    """Build a deterministic manifest fingerprint for layer-scoped cathode closures."""
+    if not closures_map:
+        return {}
+    out: dict[str, Any] = {}
+    probe_s = (0.0, 0.25, 0.5, 0.75, 0.9)
+    for key in sorted(closures_map):
+        fn = closures_map[key]
+        h = hashlib.sha256()
+        qualname = getattr(fn, "__qualname__", type(fn).__name__)
+        h.update(f"{key}:{qualname}".encode())
+        # Hash any embedded Tabulated1D / Tabulated2D closure cells deterministically
+        fn_closure = getattr(fn, "__closure__", None) or ()
+        tab_names: list[str] = []
+        for cell in fn_closure:
+            try:
+                val = cell.cell_contents
+            except ValueError:
+                continue
+            if isinstance(val, Tabulated1D):
+                tab_names.append(val.name)
+                h.update(val.name.encode("utf-8"))
+                h.update(val.interp.encode("utf-8"))
+                h.update(array_sha256(val.x).encode("utf-8"))
+                h.update(array_sha256(val.y).encode("utf-8"))
+            elif isinstance(val, Tabulated2D):
+                tab_names.append(val.name)
+                h.update(val.name.encode("utf-8"))
+                h.update(val.interp.encode("utf-8"))
+                h.update(array_sha256(val.x).encode("utf-8"))
+                h.update(array_sha256(val.y).encode("utf-8"))
+                h.update(array_sha256(val.z).encode("utf-8"))
+        # Deterministic scalar probes so arbitrary user callables also hash distinctly
+        samples: list[float] = []
+        try:
+            if key == "gas.effective_diffusivity_factor":
+                for s_val in probe_s:
+                    samples.append(float(fn(0.30, 0.0, s_val, 5.0e-8, params)))
+            elif key == "electrochem.ecsa_availability":
+                for s_val in probe_s:
+                    samples.append(float(fn(s_val, 0.0, params)))
+        except Exception:
+            samples = []
+        if samples:
+            h.update(array_sha256(np.asarray(samples, dtype=float)).encode("utf-8"))
+        out[key] = {
+            "callable": qualname,
+            "tables": tab_names,
+            "digest": h.hexdigest(),
+        }
+    return out
 
 
 def _import_casadi() -> Any:
@@ -456,6 +532,7 @@ class MacroSolver:
         try:
             x_best, z_best, q_best = self._step_idas(t_lo, b, x_lo, z_lo, ext_params=ext_params)
             diag_best = self.eval_diagnostics(t_lo + b, x_best, z_best, ext_params=ext_params)
+            _eval_event_indicator(event, diag_best, context=f"at upper bracket t={t_lo + b:.6f} s")
         except (RuntimeError, ValueError, ArithmeticError, SolverConvergenceError) as exc:
             raise SolverConvergenceError(
                 f"Event refinement endpoint evaluation failed for '{event.name}' "
@@ -479,7 +556,12 @@ class MacroSolver:
                     f"Non-finite diagnostics during event refinement for '{event.name}' "
                     f"at t={t_lo + mid:.6f} s within ({t_lo + a:.6f}, {t_lo + b:.6f}] s."
                 )
-            if event.indicator(dm) <= 0.0:
+            g_mid = _eval_event_indicator(
+                event,
+                dm,
+                context=f"during event refinement at t={t_lo + mid:.6f} s",
+            )
+            if g_mid <= 0.0:
                 b = mid
                 x_best, z_best, q_best, diag_best = xm, zm, qm, dm
             else:
@@ -584,13 +666,34 @@ class MacroSolver:
 
             # Check terminal events for zero-crossing (positive -> <= 0) against previous substep
             triggered: list[EventSpec] = []
-            for ev in self.model.events:
-                if not ev.terminal:
+            try:
+                for ev in self.model.events:
+                    if not ev.terminal:
+                        continue
+                    g_prev = _eval_event_indicator(ev, last_diag, context=f"at t={t_curr:.6f} s")
+                    g_next = _eval_event_indicator(
+                        ev, diag_next, context=f"at t={t_curr + step_dt:.6f} s"
+                    )
+                    if g_next <= 0.0 and (g_prev > 0.0 or t_curr == 0.0):
+                        triggered.append(ev)
+            except SolverConvergenceError as exc:
+                if step_dt > self.options.dt_min_s * 1.01:
+                    dt = max(step_dt * 0.5, self.options.dt_min_s)
+                    n_substep_backoffs += 1
                     continue
-                g_prev = ev.indicator(last_diag)
-                g_next = ev.indicator(diag_next)
-                if g_next <= 0.0 and (g_prev > 0.0 or t_curr == 0.0):
-                    triggered.append(ev)
+                if t_curr > times[-1] + 1e-12:
+                    times.append(t_curr)
+                    x_hist.append(x_curr.copy())
+                    z_hist.append(z_curr.copy())
+                    diag_hist.append(last_diag)
+                termination = TerminationInfo(
+                    status="numerical_failure",
+                    classification="numerical",
+                    event_name=None,
+                    time_s=t_curr,
+                    message=str(exc),
+                )
+                break
 
             if triggered:
                 # Refine all triggered terminal events without silent fallback: if any candidate
@@ -761,15 +864,42 @@ class MacroSolver:
             "voltage_v": array_sha256(scalars["voltage_v"]),
             "max_ccl_ice": array_sha256(scalars["max_ccl_ice"]),
         }
+        stack_hash = self.model.stack.geometry_hash()
+        cathode_closure_meta = _fingerprint_cathode_closures(
+            self.model._cathode_cl_mpl_closures, self.model.params
+        )
         closures: dict[str, Any] = {
             "phase_edges": [f"{e.donor}->{e.acceptor}" for e in self.model.phase_graph.edges],
             "gas_transport": self.model.gas_transport_mode,
             "thermal_mode": "coupled" if self.model.thermal_coupled else "isothermal",
             "protocol": self.model.protocol.description(),
             "preset": self.model.preset.name,
+            "stack_n_cells": self.model.stack.n_cells,
+            "stack_geometry_hash": stack_hash,
+            "stack_layers": [
+                {
+                    "name": layer.name,
+                    "n_cells": layer.n_cells,
+                    "grading": layer.grading,
+                    "grading_ratio": layer.grading_ratio,
+                }
+                for layer in self.model.stack.layers
+            ],
+            "cathode_cl_mpl_closures": cathode_closure_meta,
         }
         if extra_closures:
             closures.update(extra_closures)
+        manifest_config_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "params_config_hash": self.model.params.config_hash(),
+                    "stack_geometry_hash": stack_hash,
+                    "cathode_cl_mpl_closures": cathode_closure_meta,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
         manifest = RunManifest.create(
             model_protocol=(
                 model_protocol_override
@@ -779,7 +909,7 @@ class MacroSolver:
             resolved_parameters=self.model.params.to_manifest_dict(),
             closures=closures,
             solver_options=self.options.to_dict(),
-            config_hash=self.model.params.config_hash(),
+            config_hash=manifest_config_hash,
             seed=seed,
             calibration_status=self.model.preset.calibration_status,
             output_hashes=output_hashes,

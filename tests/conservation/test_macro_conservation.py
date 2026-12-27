@@ -85,12 +85,14 @@ def test_operating_protocols_cv_cp_piecewise_conserve_budgets() -> None:
 
 def test_vapor_product_water_injection_respects_unified_hhv_enthalpy_reference() -> None:
     """Reaction energy input must be phase-split invariant and vapor injection must pay L_vap."""
-    from pemfrost.physics.constants import M_H2O
+    from pemfrost.physics.constants import FARADAY, M_H2, M_H2O, M_N2, M_O2
     from pemfrost.physics.thermo import latent_heat_vaporization
 
     t_init = 253.15
     q_rxn_by_split: dict[tuple[float, float, float], float] = {}
     dT_ccl_by_split: dict[tuple[float, float, float], np.ndarray] = {}
+    c_eff_ccl: np.ndarray | None = None
+    water_prod_ccl: np.ndarray | None = None
 
     for split in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.5, 0.5), (0.0, 0.0, 1.0)):
         model = MacroModel(
@@ -110,6 +112,37 @@ def test_vapor_product_water_injection_respects_unified_hhv_enthalpy_reference()
         dT_all = ev.ode[t_slice.slc]
         ccl_idx = np.flatnonzero(model.stack.is_cathode_cl)
         dT_ccl_by_split[split] = np.asarray(dT_all[ccl_idx], dtype=float)
+        if split == (0.0, 1.0, 0.0):
+            p = model.params
+            s = model.stack
+            reg = model.registry
+            cp_l = p.get_constant("thermal.cp.liquid")
+            cp_i = p.get_constant("thermal.cp.ice")
+            cp_v = p.get_constant("thermal.cp.vapor")
+            cp_h2 = p.get_constant("thermal.cp.h2")
+            cp_o2 = p.get_constant("thermal.cp.o2")
+            cp_n2 = p.get_constant("thermal.cp.n2")
+            full_q: dict[str, np.ndarray] = {}
+            for fname in ("q_n", "q_f", "q_l", "q_i", "q_v", "q_h2", "q_o2", "q_n2"):
+                arr = np.zeros(s.n_cells, dtype=float)
+                fs = reg.diff_fields[fname]
+                arr[list(fs.cell_indices)] = x0[fs.slc]
+                full_q[fname] = arr
+            c_eff_ccl = np.asarray(
+                [
+                    float(s.rho_cp_dry[j])
+                    + (full_q["q_n"][j] + full_q["q_l"][j]) * M_H2O * cp_l
+                    + (full_q["q_f"][j] + full_q["q_i"][j]) * M_H2O * cp_i
+                    + full_q["q_v"][j] * M_H2O * cp_v
+                    + full_q["q_h2"][j] * M_H2 * cp_h2
+                    + full_q["q_o2"][j] * M_O2 * cp_o2
+                    + full_q["q_n2"][j] * M_N2 * cp_n2
+                    for j in ccl_idx
+                ],
+                dtype=float,
+            )
+            j_rxn_ccl = np.asarray([float(ev.observables["j_rxn"][j]) for j in ccl_idx])
+            water_prod_ccl = (-j_rxn_ccl) / (2.0 * FARADAY)
 
     # 1. Total reaction energy input is identical across all product-water phase splits
     ref_q = q_rxn_by_split[(1.0, 0.0, 0.0)]
@@ -119,8 +152,26 @@ def test_vapor_product_water_injection_respects_unified_hhv_enthalpy_reference()
         )
 
     # 2. Vapor injection cools CCL relative to liquid injection by exact M_H2O * L_vap / C_eff
-    assert np.all(dT_ccl_by_split[(0.0, 0.0, 1.0)] < dT_ccl_by_split[(0.0, 1.0, 0.0)])
-    assert float(latent_heat_vaporization(t_init)) * M_H2O > 4.0e4
+    assert c_eff_ccl is not None and water_prod_ccl is not None
+    expected_cooling_w_per_m3 = water_prod_ccl * M_H2O * float(latent_heat_vaporization(t_init))
+    actual_cooling_w_per_m3 = c_eff_ccl * (
+        dT_ccl_by_split[(0.0, 1.0, 0.0)] - dT_ccl_by_split[(0.0, 0.0, 1.0)]
+    )
+    np.testing.assert_allclose(
+        actual_cooling_w_per_m3,
+        expected_cooling_w_per_m3,
+        rtol=1e-10,
+        atol=1e-8,
+    )
+    half_cooling_w_per_m3 = c_eff_ccl * (
+        dT_ccl_by_split[(0.0, 1.0, 0.0)] - dT_ccl_by_split[(0.0, 0.5, 0.5)]
+    )
+    np.testing.assert_allclose(
+        half_cooling_w_per_m3,
+        0.5 * expected_cooling_w_per_m3,
+        rtol=1e-10,
+        atol=1e-8,
+    )
 
     # 3. Closed adiabatic system: vapor generation + condensation conserves exact same total energy
     #    as direct liquid generation at identical current, reaction progress, and zero heat loss.

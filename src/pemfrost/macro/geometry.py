@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from dataclasses import dataclass
 from typing import Literal
@@ -176,6 +178,35 @@ class LayerStack:
             raise ParameterError(
                 "LayerStack must contain anode CL, membrane (MEM), and cathode CL."
             )
+
+    def geometry_hash(self) -> str:
+        """Compute a deterministic SHA-256 digest of the discretized 1D MEA geometry."""
+        payload = {
+            "n_cells": self.n_cells,
+            "layers": [
+                {
+                    "name": layer.name,
+                    "kind": layer.kind,
+                    "side": layer.side,
+                    "thickness_m": float(layer.thickness_m),
+                    "n_cells": int(layer.n_cells),
+                    "grading": layer.grading,
+                    "grading_ratio": float(layer.grading_ratio),
+                    "porosity": float(layer.porosity),
+                    "omega_ion": float(layer.omega_ion),
+                    "permeability_m2": float(layer.permeability_m2),
+                    "contact_angle_deg": float(layer.contact_angle_deg),
+                    "sigma_s": float(layer.sigma_s),
+                    "k_dry": float(layer.k_dry),
+                    "rho_cp_dry": float(layer.rho_cp_dry),
+                    "r_pore_m": float(layer.r_pore_m),
+                }
+                for layer in self.layers
+            ],
+            "dx_m": [float(v) for v in self.dx_m],
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
 
     @classmethod
     def default_mea(
