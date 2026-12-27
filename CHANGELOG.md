@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-27
+
+### Added
+
+- **Initial-state event checking and piecewise protocol breakpoints (`pemfrost.macro.solver`, `pemfrost.bridge.online_coupler`)**:
+  - Evaluated terminal event indicators immediately after consistent algebraic
+    initialization at `t = 0` so initial-state violations terminate cleanly at
+    `t = 0.0` instead of stepping over them.
+  - Added interior `PiecewiseProfile.times_s` knots as mandatory stepping
+    breakpoints in both `MacroSolver.solve` and `OnlineMacroMicroCoupler.run`
+    so transient piecewise excursions are not stepped over.
+- **Built-in closure provenance metadata (`pemfrost.bridge.upscaling`, `pemfrost.macro.solver`)**:
+  - Attached explicit `_pemfrost_closure_metadata` (including
+    `ecsa_liquid_weight`, `diffusivity_mode`, floors, and table digest) onto
+    closures produced by `to_macro_closures`.
+  - Expanded `_fingerprint_cathode_closures` to hash closure metadata and
+    multi-point `(eps, s_l, s_i)` probes (including non-zero `s_l`) and record
+    `"fingerprint_scope"` (`"metadata+tables+probes"` vs. `"probe_only"`).
+- **Failed-refinement attempt counter (`pemfrost.bridge.online_coupler`)**:
+  - Added `n_failed_refinements` to `OnlineCoupledResult` and `RunManifest`
+    closures to distinguish failed event-refinement attempts from
+    `n_failed_refinement_updates` (micro feedback evaluations consumed during
+    failed refinements).
+
 ## [0.2.1] - 2026-12-27
 
 ### Added
