@@ -60,9 +60,20 @@ def throat_conductance_bosanquet(
     pressure_pa: float = 1.5 * P_ATM,
     *,
     molar_mass_kg_per_mol: float = M_O2,
+    d_mol_o2_fn: Callable[[float, float], float] | None = None,
 ) -> np.ndarray:
-    """Cylindrical throat Bosanquet O2 diffusive conductance :math:`g_t = \\pi r_{t,\\text{eff}}^2 D_{t,\\text{eff}} / L_t` [m^3/s]."""
-    d_mol = float(d_o2_power_law(temperature_k, pressure_pa))
+    """Cylindrical throat Bosanquet O2 diffusive conductance [m^3/s].
+
+    Applies the coarse-grained pore-bundle area renormalization
+    :math:`B_t = \\sqrt{m_a^{2/3} m_b^{2/3}}` stored in ``throat_props["area_multiplier"]``
+    (default 1.0 when absent) so homogenized diffusivity is invariant to computational
+    pore count at fixed domain volume and porosity.
+    """
+    d_mol = (
+        float(d_o2_power_law(temperature_k, pressure_pa))
+        if d_mol_o2_fn is None
+        else float(d_mol_o2_fn(temperature_k, pressure_pa))
+    )
     g_t = np.zeros(network.n_throats, dtype=float)
     area_mult = network.throat_props.get("area_multiplier")
     mask = throat_open & (r_throat_eff > 0.0)
@@ -87,14 +98,19 @@ def throat_conductance_bosanquet_restricted(
     *,
     molar_mass_kg_per_mol: float = M_O2,
     r_mol_m: float = R_MOL_O2_M,
+    d_mol_o2_fn: Callable[[float, float], float] | None = None,
 ) -> np.ndarray:
     """Bosanquet conductance with Renkin–Satterfield / Ye–Coppens configurational hindrance [m^3/s].
 
     Equation
     --------
     .. math::
-        D_{t,\\text{eff}} = \\left(1 - \\frac{r_{\\text{mol}}}{r_{t,\\text{eff}}}\\right)^4
+        g_t = B_t \\frac{\\pi r_{t,\\text{eff}}^2}{L_t}
+        \\left(1 - \\frac{r_{\\text{mol}}}{r_{t,\\text{eff}}}\\right)^4
         \\frac{D_{\\text{mol}} D_{\\text{Kn}}(r_{t,\\text{eff}})}{D_{\\text{mol}} + D_{\\text{Kn}}(r_{t,\\text{eff}})}
+
+    where :math:`B_t = \\sqrt{m_a^{2/3} m_b^{2/3}}` is the 3D scale-invariant pore-bundle
+    area multiplier (default 1.0 when ``throat_props["area_multiplier"]`` is absent).
 
     Note on literature correction: Ye et al. (*AIChE J.* 65,
     2019, Eq. 7) misprinted the steric hindrance ratio as ``(1 - r/r_0)^4``
@@ -103,7 +119,11 @@ def throat_conductance_bosanquet_restricted(
     ``(1 - r_mol / r_eff)^4`` is used here so fresh pores approach 1 and
     conductance vanishes smoothly at the molecular plugging cutoff ``r_eff = r_mol``.
     """
-    d_mol = float(d_o2_power_law(temperature_k, pressure_pa))
+    d_mol = (
+        float(d_o2_power_law(temperature_k, pressure_pa))
+        if d_mol_o2_fn is None
+        else float(d_mol_o2_fn(temperature_k, pressure_pa))
+    )
     g_t = np.zeros(network.n_throats, dtype=float)
     area_mult = network.throat_props.get("area_multiplier")
     mask = throat_open & (r_throat_eff > r_mol_m)
@@ -127,6 +147,7 @@ def evaluate_throat_conductance(
     temperature_k: float = 263.15,
     pressure_pa: float = 1.5 * P_ATM,
     conductance_model: str | ConductanceCallable = "bosanquet_restricted",
+    d_mol_o2_fn: Callable[[float, float], float] | None = None,
 ) -> np.ndarray:
     """Evaluate throat O2 diffusive conductances [m^3/s] via named model or callable."""
     if callable(conductance_model):
@@ -136,10 +157,23 @@ def evaluate_throat_conductance(
         )
     else:
         fn = get_correlation("micro.throat_gas_conductance", conductance_model)
-        g = np.asarray(
-            fn(network, r_throat_eff, throat_open, temperature_k, pressure_pa),
-            dtype=float,
-        )
+        if d_mol_o2_fn is not None and conductance_model in ("bosanquet", "bosanquet_restricted"):
+            g = np.asarray(
+                fn(
+                    network,
+                    r_throat_eff,
+                    throat_open,
+                    temperature_k,
+                    pressure_pa,
+                    d_mol_o2_fn=d_mol_o2_fn,
+                ),
+                dtype=float,
+            )
+        else:
+            g = np.asarray(
+                fn(network, r_throat_eff, throat_open, temperature_k, pressure_pa),
+                dtype=float,
+            )
     if g.shape != (network.n_throats,) or np.any(g < 0.0) or not np.all(np.isfinite(g)):
         raise ParameterError(
             "Throat conductance model must return finite non-negative (Nt,) array."
@@ -410,6 +444,7 @@ def compute_effective_o2_diffusivity(
     tpb_model: str | SiteDeactivationCallable = "volume_saturation",
     tpb_kwargs: Mapping[str, Any] | None = None,
     r_mol_m: float = R_MOL_O2_M,
+    d_mol_o2_fn: Callable[[float, float], float] | None = None,
 ) -> GasTransportResult:
     """Solve steady-state O2 diffusion on the pruned percolating subgraph.
 
@@ -421,7 +456,11 @@ def compute_effective_o2_diffusivity(
     s_i = np.zeros(n_p, dtype=float) if s_i_pore is None else np.asarray(s_i_pore, dtype=float)
     s_l = np.zeros(n_p, dtype=float) if s_l_pore is None else np.asarray(s_l_pore, dtype=float)
 
-    d_mol = float(d_o2_power_law(temperature_k, pressure_pa))
+    d_mol = (
+        float(d_o2_power_law(temperature_k, pressure_pa))
+        if d_mol_o2_fn is None
+        else float(d_mol_o2_fn(temperature_k, pressure_pa))
+    )
     r_eff, throat_open = evaluate_ice_growth_rule(
         network, s_i, s_l, rule=ice_growth_rule, r_mol_m=r_mol_m
     )
@@ -432,6 +471,7 @@ def compute_effective_o2_diffusivity(
         temperature_k=temperature_k,
         pressure_pa=pressure_pa,
         conductance_model=conductance_model,
+        d_mol_o2_fn=d_mol_o2_fn,
     )
 
     inlet_label, outlet_label, length_m, area_m2 = _direction_faces_and_geometry(network, direction)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -159,6 +159,7 @@ def run_mode_a_sweep(
     r_mol_m: float = R_MOL_O2_M,
     compute_in_plane: bool = True,
     save_snapshots: bool = True,
+    d_mol_o2_fn: Callable[[float, float], float] | None = None,
 ) -> ModeASweepResult:
     """Execute a complete Mode A quasi-static capillary invasion -> freezing -> O2 sweep.
 
@@ -247,6 +248,7 @@ def run_mode_a_sweep(
             tpb_model=tpb_model,
             tpb_kwargs=tpb_kwargs,
             r_mol_m=r_mol_m,
+            d_mol_o2_fn=d_mol_o2_fn,
         )
         if compute_in_plane:
             res_x = compute_effective_o2_diffusivity(
@@ -261,6 +263,7 @@ def run_mode_a_sweep(
                 tpb_model=tpb_model,
                 tpb_kwargs=tpb_kwargs,
                 r_mol_m=r_mol_m,
+                d_mol_o2_fn=d_mol_o2_fn,
             )
             d_x = res_x.d_eff_m2_per_s
             rel_x = res_x.relative_diffusivity
