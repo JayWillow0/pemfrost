@@ -592,6 +592,35 @@ def to_macro_closures(
         tab_map["capillary.pc_curve"] = tab_pc
         tab_map["capillary.k_rl"] = tab_krl
 
+    table_hash = table.content_hash()
+    _gas_diffusivity_factor._pemfrost_closure_metadata = {  # type: ignore[attr-defined]
+        "source": "pemfrost.bridge.to_macro_closures",
+        "closure_key": "gas.effective_diffusivity_factor",
+        "diffusivity_mode": diffusivity_mode,
+        "min_diffusivity_factor": float(min_diffusivity_factor),
+        "table_content_hash": table_hash,
+    }
+    _ecsa_availability._pemfrost_closure_metadata = {  # type: ignore[attr-defined]
+        "source": "pemfrost.bridge.to_macro_closures",
+        "closure_key": "electrochem.ecsa_availability",
+        "min_ecsa_factor": float(min_ecsa_factor),
+        "ecsa_liquid_weight": float(ecsa_liquid_weight),
+        "table_content_hash": table_hash,
+    }
+    if export_capillary:
+        _capillary_pc_curve._pemfrost_closure_metadata = {  # type: ignore[attr-defined]
+            "source": "pemfrost.bridge.to_macro_closures",
+            "closure_key": "capillary.pc_curve",
+            "pc_scale_by_sigma": bool(pc_scale_by_sigma),
+            "sigma_ref_n_per_m": sigma_ref,
+            "table_content_hash": table_hash,
+        }
+        _capillary_k_rl._pemfrost_closure_metadata = {  # type: ignore[attr-defined]
+            "source": "pemfrost.bridge.to_macro_closures",
+            "closure_key": "capillary.k_rl",
+            "table_content_hash": table_hash,
+        }
+
     return MacroClosureBundle(
         table=table,
         closures=closures,

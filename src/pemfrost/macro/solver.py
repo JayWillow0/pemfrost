@@ -23,6 +23,7 @@ from pemfrost.core.manifest import (
 from pemfrost.core.tabulated import Tabulated1D, Tabulated2D
 from pemfrost.macro.events import EventSpec
 from pemfrost.macro.model import MacroModel
+from pemfrost.macro.protocols import PiecewiseProfile
 
 
 def _eval_event_indicator(
@@ -48,12 +49,40 @@ def _fingerprint_cathode_closures(
     if not closures_map:
         return {}
     out: dict[str, Any] = {}
-    probe_s = (0.0, 0.25, 0.5, 0.75, 0.9)
+    gas_probes = (
+        (0.30, 0.0, 0.0),
+        (0.30, 0.0, 0.25),
+        (0.30, 0.10, 0.25),
+        (0.30, 0.0, 0.50),
+        (0.30, 0.0, 0.75),
+        (0.30, 0.0, 0.90),
+        (0.40, 0.0, 0.25),
+        (0.40, 0.10, 0.50),
+    )
+    ecsa_probes = (
+        (0.0, 0.0),
+        (0.25, 0.0),
+        (0.25, 0.10),
+        (0.50, 0.0),
+        (0.50, 0.15),
+        (0.75, 0.0),
+        (0.90, 0.0),
+    )
     for key in sorted(closures_map):
         fn = closures_map[key]
         h = hashlib.sha256()
         qualname = getattr(fn, "__qualname__", type(fn).__name__)
         h.update(f"{key}:{qualname}".encode())
+
+        # Include explicit constructor metadata when declared by built-in or user closures
+        raw_meta = getattr(fn, "_pemfrost_closure_metadata", None)
+        explicit_meta: dict[str, Any] | None = None
+        if isinstance(raw_meta, Mapping):
+            explicit_meta = dict(raw_meta)
+            h.update(
+                json.dumps(explicit_meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            )
+
         # Hash any embedded Tabulated1D / Tabulated2D closure cells deterministically
         fn_closure = getattr(fn, "__closure__", None) or ()
         tab_names: list[str] = []
@@ -75,24 +104,30 @@ def _fingerprint_cathode_closures(
                 h.update(array_sha256(val.x).encode("utf-8"))
                 h.update(array_sha256(val.y).encode("utf-8"))
                 h.update(array_sha256(val.z).encode("utf-8"))
-        # Deterministic scalar probes so arbitrary user callables also hash distinctly
+        # Multi-point scalar probes (including non-zero liquid saturation and varied porosity)
         samples: list[float] = []
         try:
             if key == "gas.effective_diffusivity_factor":
-                for s_val in probe_s:
-                    samples.append(float(fn(0.30, 0.0, s_val, 5.0e-8, params)))
+                for eps_val, sl_val, si_val in gas_probes:
+                    samples.append(float(fn(eps_val, sl_val, si_val, 5.0e-8, params)))
             elif key == "electrochem.ecsa_availability":
-                for s_val in probe_s:
-                    samples.append(float(fn(s_val, 0.0, params)))
+                for si_val, sl_val in ecsa_probes:
+                    samples.append(float(fn(si_val, sl_val, params)))
         except Exception:
             samples = []
         if samples:
             h.update(array_sha256(np.asarray(samples, dtype=float)).encode("utf-8"))
-        out[key] = {
+        entry: dict[str, Any] = {
             "callable": qualname,
             "tables": tab_names,
+            "fingerprint_scope": (
+                "metadata+tables+probes" if explicit_meta is not None else "probe_only"
+            ),
             "digest": h.hexdigest(),
         }
+        if explicit_meta is not None:
+            entry["metadata"] = explicit_meta
+        out[key] = entry
     return out
 
 
@@ -602,13 +637,35 @@ class MacroSolver:
         inv0 = self.model.stored_inventories(x_curr)
         diag0 = self._eval_diagnostics(0.0, x_curr, z_curr)
 
-        # Check if any terminal domain guard is already violated at t = 0
+        # Check if any terminal event or domain guard is already violated at t = 0
         times: list[float] = [0.0]
         x_hist: list[np.ndarray] = [x_curr.copy()]
         z_hist: list[np.ndarray] = [z_curr.copy()]
         diag_hist: list[dict[str, Any]] = [diag0]
+        termination: TerminationInfo | None = None
+        try:
+            for ev in self.model.events:
+                if not ev.terminal:
+                    continue
+                if _eval_event_indicator(ev, diag0, context="at initial state t=0.0 s") <= 0.0:
+                    termination = TerminationInfo(
+                        status=f"event:{ev.name}",
+                        classification=ev.classification,
+                        event_name=ev.name,
+                        time_s=0.0,
+                        message=f"{ev.description} (already satisfied at initial state t = 0 s).",
+                    )
+                    break
+        except SolverConvergenceError as exc:
+            termination = TerminationInfo(
+                status="numerical_failure",
+                classification="numerical",
+                event_name=None,
+                time_s=0.0,
+                message=str(exc),
+            )
 
-        # Build sorted, deduplicated step targets
+        # Build sorted, deduplicated step targets and piecewise protocol knots
         if t_eval_s is not None:
             grid = np.asarray(t_eval_s, dtype=float)
             raw_targets = sorted({float(v) for v in grid if 0.0 < v <= t_end_s})
@@ -618,13 +675,27 @@ class MacroSolver:
         else:
             targets = []
 
+        proto_knots: list[float] = (
+            sorted(
+                {
+                    float(tk)
+                    for tk in self.model.protocol.times_s
+                    if 0.0 < float(tk) < t_end_s - 1e-12
+                }
+            )
+            if isinstance(self.model.protocol, PiecewiseProfile)
+            else []
+        )
+        knot_idx = 0
+
         dt = min(self.options.dt_initial_s, t_end_s)
         target_idx = 0
         last_diag = diag0
         n_substep_backoffs = 0
-        termination: TerminationInfo | None = None
 
-        while t_curr < t_end_s - 1e-12:
+        while termination is None and t_curr < t_end_s - 1e-12:
+            while knot_idx < len(proto_knots) and proto_knots[knot_idx] <= t_curr + 1e-12:
+                knot_idx += 1
             if targets:
                 next_t = targets[target_idx]
                 rem = next_t - t_curr
@@ -633,6 +704,8 @@ class MacroSolver:
                 next_t = t_end_s
                 rem = t_end_s - t_curr
                 step_dt = min(dt, rem)
+            if knot_idx < len(proto_knots):
+                step_dt = min(step_dt, proto_knots[knot_idx] - t_curr)
 
             try:
                 x_next, z_next, q_step = self._step_idas(t_curr, step_dt, x_curr, z_curr)

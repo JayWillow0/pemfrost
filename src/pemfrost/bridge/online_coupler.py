@@ -38,7 +38,7 @@ from pemfrost.core.manifest import SimulationResult, TerminationInfo
 from pemfrost.macro.events import EventSpec
 from pemfrost.macro.geometry import LayerStack
 from pemfrost.macro.model import MacroModel
-from pemfrost.macro.protocols import ConstantCurrent, OperatingProtocol
+from pemfrost.macro.protocols import ConstantCurrent, OperatingProtocol, PiecewiseProfile
 from pemfrost.macro.solver import (
     ExternalCellFieldSpec,
     MacroSolver,
@@ -193,6 +193,7 @@ class OnlineCoupledResult:
     wall_time_s: float
     n_picard_backoffs: int = 0
     n_step_backoffs: int = 0
+    n_failed_refinements: int = 0
     n_failed_refinement_updates: int = 0
     max_gt_unfrozen_fraction: float = 0.0
 
@@ -1676,6 +1677,7 @@ class OnlineMacroMicroCoupler:
         n_picard_total = 0
         n_picard_backoffs = 0
         n_step_backoffs = 0
+        n_failed_refinements = 0
         n_failed_refinement_updates = 0
         max_picard_res = 0.0
         max_o2_res = o2_res0
@@ -1686,11 +1688,51 @@ class OnlineMacroMicroCoupler:
         last_d_glob = d_glob0
         last_i_mic = i_mic0
 
-        dt = min(cfg.dt_step_s, t_end_s)
+        # Check if any terminal event or domain guard is already violated at t = 0
         termination: TerminationInfo | None = None
+        try:
+            for ev in self.model.events:
+                if not ev.terminal:
+                    continue
+                if _eval_event_indicator(ev, diag0, context="at initial state t=0.0 s") <= 0.0:
+                    termination = TerminationInfo(
+                        status=f"event:{ev.name}",
+                        classification=ev.classification,
+                        event_name=ev.name,
+                        time_s=0.0,
+                        message=f"{ev.description} (already satisfied at initial state t = 0 s).",
+                    )
+                    break
+        except SolverConvergenceError as exc:
+            termination = TerminationInfo(
+                status="numerical_failure",
+                classification="numerical",
+                event_name=None,
+                time_s=0.0,
+                message=str(exc),
+            )
 
-        while t_curr < t_end_s - 1e-12:
+        proto_knots: list[float] = (
+            sorted(
+                {
+                    float(tk)
+                    for tk in self.model.protocol.times_s
+                    if 0.0 < float(tk) < t_end_s - 1e-12
+                }
+            )
+            if isinstance(self.model.protocol, PiecewiseProfile)
+            else []
+        )
+        knot_idx = 0
+
+        dt = min(cfg.dt_step_s, t_end_s)
+
+        while termination is None and t_curr < t_end_s - 1e-12:
+            while knot_idx < len(proto_knots) and proto_knots[knot_idx] <= t_curr + 1e-12:
+                knot_idx += 1
             step_dt = min(dt, t_end_s - t_curr)
+            if knot_idx < len(proto_knots):
+                step_dt = min(step_dt, proto_knots[knot_idx] - t_curr)
             picard_sub: _PicardSubstepResult | None = None
 
             if cfg.coupling_mode == "explicit_event":
@@ -1832,6 +1874,7 @@ class OnlineMacroMicroCoupler:
                             ParameterError,
                         ) as exc:
                             n_picard_total += self._last_refine_iters
+                            n_failed_refinements += 1
                             n_failed_refinement_updates += self._run_eval_count - evals_before
                             failed_events.append((ev, exc))
 
@@ -2135,6 +2178,7 @@ class OnlineMacroMicroCoupler:
                 "n_picard_iters_total": n_picard_total,
                 "n_picard_backoffs": n_picard_backoffs,
                 "n_step_backoffs": n_step_backoffs,
+                "n_failed_refinements": n_failed_refinements,
                 "n_failed_refinement_updates": n_failed_refinement_updates,
                 "max_gt_unfrozen_fraction": max_gt_unfrozen,
                 "micro_seed": self.network.seed,
@@ -2172,6 +2216,7 @@ class OnlineMacroMicroCoupler:
             wall_time_s=wall_s,
             n_picard_backoffs=n_picard_backoffs,
             n_step_backoffs=n_step_backoffs,
+            n_failed_refinements=n_failed_refinements,
             n_failed_refinement_updates=n_failed_refinement_updates,
             max_gt_unfrozen_fraction=max_gt_unfrozen,
         )
