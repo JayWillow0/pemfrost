@@ -295,16 +295,45 @@ def test_online_coupling_picard_nonconvergence_dirichlet_equivalence_and_overflo
             t_cold, np.full(sm.n_slices, -0.05), np.zeros(sm.n_slices)
         )
 
-    # 3. Gibbs-Thomson warm-subzero conservation: unfrozen excess stays as supercooled liquid
+    # 3. Gibbs-Thomson warm-subzero conservation: unfrozen excess converts to supercooled
+    #    liquid with exact water mass conservation (rho_i / rho_l) and real audited residual.
+    from pemfrost.physics.transport import (
+        water_density_ice_constant,
+        water_density_liquid_constant,
+    )
+
     t_warm_sub = np.full(sm.n_slices, 273.05, dtype=float)  # -0.1 C: only largest pores can freeze
     si_req = np.array([0.65, 0.65, 0.65, 0.0, 0.0], dtype=float)
     sl_p, si_p = coupler._assign_slice_saturations(t_warm_sub, np.zeros(sm.n_slices), si_req)
     assert coupler._last_gt_unfrozen_fraction > 0.25
+    assert coupler._last_projection_mass_rel_residual < 1e-12
+    rho_l_w = float(water_density_liquid_constant(273.05))
+    rho_i_w = float(water_density_ice_constant(273.05))
     for k in range(sm.n_ccl_slices):
         p_idx = sm.slice_pore_indices[k]
         v_k = net.pore_volume[p_idx]
+        m_act = float(np.sum(v_k * (rho_i_w * si_p[p_idx] + rho_l_w * sl_p[p_idx])))
+        m_req = float(np.sum(v_k) * rho_i_w * si_req[k])
+        assert m_act == pytest.approx(m_req, rel=1e-12)
         tot_sat_k = float(np.sum(v_k * (si_p[p_idx] + sl_p[p_idx])) / np.sum(v_k))
-        assert tot_sat_k == pytest.approx(float(si_req[k]), rel=1e-12)
+        assert tot_sat_k < float(si_req[k])  # liquid occupies less volume than equal-mass ice
+
+    # Fully non-freezable temperature (273.15 K) and near-zero negative BDF noise sanitization
+    t_melt = np.full(sm.n_slices, 273.15, dtype=float)
+    sl_m, si_m = coupler._assign_slice_saturations(
+        t_melt, np.full(sm.n_slices, -1e-9), np.array([0.5, 0.5, 0.5, 0.0, 0.0])
+    )
+    assert float(np.max(si_m)) == 0.0
+    assert coupler._last_projection_mass_rel_residual < 1e-12
+    assert float(np.sum(net.pore_volume * sl_m) * rho_l_w) == pytest.approx(
+        float(
+            sum(
+                np.sum(net.pore_volume[sm.slice_pore_indices[k]]) * 0.5 * rho_i_w
+                for k in range(sm.n_ccl_slices)
+            )
+        ),
+        rel=1e-12,
+    )
 
     # 4. Forced mid-run unrecoverable Picard non-convergence stops with numerical_failure
     #    and returns all prior valid states with exact conservation budgets
@@ -386,3 +415,260 @@ def test_online_coupling_picard_nonconvergence_dirichlet_equivalence_and_overflo
     audit_conservation(
         res_ov.macro_result, water_tol=1e-7, energy_tol=1e-7, charge_tol=1e-7, species_tol=1e-6
     )
+
+
+def test_joint_event_refinement_replay_snapshot_and_manifest_provenance() -> None:
+    """Terminal event state must simultaneously satisfy event root, Picard tolerance, and snapshot parity."""
+    from pemfrost.macro import SolverOptions
+
+    net = build_cl_mpl_composite(n_pores_cl=250, n_pores_mpl=350, mpl_thickness_m=30.0e-6, seed=42)
+    cfg = OnlineCouplingConfig(
+        coupling_mode="picard_tight",
+        dt_step_s=2.0,
+        picard_max_iter=8,
+        picard_tol=1e-3,
+        zero_ice_calibration_mode="relative_to_dry",
+        snapshot_times_s=(0.0, 30.0),
+    )
+    model = MacroModel("tajiri2007_minus20c_calibrated", overrides={"macro.lambda_init": 2.9})
+    coupler = OnlineMacroMicroCoupler(
+        model,
+        net,
+        coupling_config=cfg,
+        solver_options=SolverOptions(dt_max_s=1.0),
+    )
+    res = coupler.run(t_end_s=110.0)
+    m = res.macro_result
+    assert m.termination.status == "event:pore_blockage"
+    assert m.termination.classification == "physical"
+    assert res.max_picard_residual <= cfg.picard_tol
+
+    # Manifest carries a valid 64-hex-char SHA-256 package source hash
+    assert len(m.manifest.source_hash) == 64
+    assert all(ch in "0123456789abcdef" for ch in m.manifest.source_hash)
+
+    # Independent replay at terminal state satisfies Picard tolerance (not just history overwrite)
+    t_end = float(m.times_s[-1])
+    snap_end = res.snapshots[t_end]
+    assert snap_end.transport.relative_diffusivity == pytest.approx(
+        float(res.micro_d_global_history[-1]), rel=1e-12
+    )
+    assert snap_end.freezing.initial_mass_kg > 0.0
+    assert snap_end.freezing.mass_rel_residual < 1e-12
+
+    # Re-evaluate micro feedback directly at terminal macro diagnostics
+    sm = coupler.slice_map
+    idx_all = np.asarray(sm.coupled_cell_indices, dtype=np.int64)
+    idx_ccl = np.asarray(sm.ccl_cell_indices, dtype=np.int64)
+    d_replay, f_replay, d_glob_replay, _, _ = coupler.evaluate_micro_feedback(
+        {
+            "T": m.fields["T_all"][-1],
+            "P_gas": np.full(model.stack.n_cells, model.params.get_constant("macro.p_cathode")),
+            "s_l": m.fields["s_l_all"][-1],
+            "s_i": m.fields["s_i_all"][-1],
+            "eta_cell": np.full(model.stack.n_cells, -0.45),
+            "c_o2": m.fields["c_o2_all"][-1],
+        }
+    )
+    d_stored = res.d_o2_rel_history[-1]
+    f_stored = res.f_ecsa_history[-1]
+    res_d = float(
+        np.max(
+            np.abs(d_replay - d_stored)
+            / np.maximum(np.maximum(d_replay, d_stored), cfg.d_rel_floor)
+        )
+    )
+    res_f = float(
+        np.max(
+            np.abs(f_replay - f_stored) / np.maximum(np.maximum(f_replay, f_stored), cfg.ecsa_floor)
+        )
+    )
+    assert max(res_d, res_f) <= cfg.picard_tol
+    assert d_glob_replay == pytest.approx(float(res.micro_d_global_history[-1]), rel=1e-12)
+    max_sat_end = float(np.max(m.fields["s_i_all"][-1, idx_ccl] + m.fields["s_l_all"][-1, idx_ccl]))
+    assert 0.98 - 1e-6 <= max_sat_end <= 0.98 + 1e-3
+    assert idx_all.size == sm.n_slices
+    audit_conservation(m, water_tol=1e-7, energy_tol=1e-7, charge_tol=1e-7, species_tol=1e-6)
+
+
+def test_event_refinement_fault_injection_preserves_order_and_never_silently_falls_back() -> None:
+    """Fault injection on MacroSolver and OnlineMacroMicroCoupler must never swap events or fake convergence."""
+    from pemfrost.macro import EventSpec, SolverOptions
+
+    def _make_events(reverse: bool = False) -> list[EventSpec]:
+        ev1 = EventSpec(
+            name="early_root",
+            description="Analytical root at t=0.15 s",
+            indicator=lambda d: 0.15 - float(d["time_s"]),
+            classification="physical",
+            terminal=True,
+        )
+        ev2 = EventSpec(
+            name="late_root",
+            description="Analytical root at t=0.37 s",
+            indicator=lambda d: 0.37 - float(d["time_s"]),
+            classification="physical",
+            terminal=True,
+        )
+        return [ev2, ev1] if reverse else [ev1, ev2]
+
+    # 1. MacroSolver: normal case returns early_root regardless of registration order
+    for rev in (False, True):
+        m = MacroModel("standard", events=_make_events(reverse=rev))
+        s = MacroSolver(m, options=SolverOptions(dt_initial_s=0.5, dt_max_s=0.5, dt_min_s=0.5))
+        res = s.solve(t_end_s=1.0)
+        assert res.termination.status == "event:early_root"
+        assert res.termination.time_s == pytest.approx(0.15, abs=5e-4)
+
+    # 2. MacroSolver: exception on early_root MUST NOT let late_root win
+    m_f1 = MacroModel("standard", events=_make_events(reverse=False))
+    s_f1 = MacroSolver(m_f1, options=SolverOptions(dt_initial_s=0.5, dt_max_s=0.5, dt_min_s=0.5))
+    orig_ref = s_f1._refine_event
+
+    def _fail_early(t_lo, x_lo, z_lo, dt_full, event):
+        if event.name == "early_root":
+            raise RuntimeError("Injected failure on earliest event")
+        return orig_ref(t_lo, x_lo, z_lo, dt_full, event)
+
+    s_f1._refine_event = _fail_early  # type: ignore[method-assign]
+    res_f1 = s_f1.solve(t_end_s=1.0)
+    assert res_f1.termination.status == "numerical_failure"
+    assert res_f1.termination.classification == "numerical"
+    assert res_f1.termination.event_name is None
+
+    # 3. MacroSolver: bisection midpoint failure at dt_min_s MUST NOT silently return 0.5 s as physical
+    m_f2 = MacroModel("standard", events=_make_events(reverse=False))
+    s_f2 = MacroSolver(m_f2, options=SolverOptions(dt_initial_s=0.5, dt_max_s=0.5, dt_min_s=0.5))
+    orig_step = s_f2._step_idas
+
+    def _fail_mid(t_start, dt, x, z, *, ext_params=None):
+        if abs(t_start + dt - 0.25) < 1e-9:
+            raise RuntimeError("Injected bisection midpoint failure")
+        return orig_step(t_start, dt, x, z, ext_params=ext_params)
+
+    s_f2._step_idas = _fail_mid  # type: ignore[method-assign]
+    res_f2 = s_f2.solve(t_end_s=1.0)
+    assert res_f2.termination.status == "numerical_failure"
+    assert res_f2.termination.classification == "numerical"
+
+    # 4. OnlineMacroMicroCoupler (picard_tight & explicit_event): same guarantees
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, seed=42)
+    for mode in ("picard_tight", "explicit_event"):
+        m_on = MacroModel("standard", events=_make_events(reverse=False))
+        coupler = OnlineMacroMicroCoupler(
+            m_on,
+            net,
+            coupling_config=OnlineCouplingConfig(
+                coupling_mode=mode,
+                dt_step_s=0.5,
+                solve_reactive_o2_diagnostic=False,
+            ),
+            solver_options=SolverOptions(dt_initial_s=0.5, dt_max_s=0.5, dt_min_s=0.5),
+        )
+        res_ok = coupler.run(t_end_s=1.0)
+        assert res_ok.macro_result.termination.status == "event:early_root"
+        assert res_ok.macro_result.termination.time_s == pytest.approx(0.15, abs=5e-4)
+
+        # Inject failure on early_root -> must return numerical_failure, never late_root
+        coupler_bad = OnlineMacroMicroCoupler(
+            m_on,
+            net,
+            coupling_config=OnlineCouplingConfig(
+                coupling_mode=mode,
+                dt_step_s=0.5,
+                solve_reactive_o2_diagnostic=False,
+            ),
+            solver_options=SolverOptions(dt_initial_s=0.5, dt_max_s=0.5, dt_min_s=0.5),
+        )
+        if mode == "picard_tight":
+            orig_ce = coupler_bad._refine_coupled_event
+
+            def _fail_ce(t_lo, x_lo, z_lo, diag_lo, dt_full, ev, p_lo, full_sub, _orig=orig_ce):
+                if ev.name == "early_root":
+                    raise RuntimeError("Injected coupled failure on early_root")
+                return _orig(t_lo, x_lo, z_lo, diag_lo, dt_full, ev, p_lo, full_sub)
+
+            coupler_bad._refine_coupled_event = _fail_ce  # type: ignore[method-assign]
+        else:
+            orig_re = coupler_bad.solver.refine_event
+
+            def _fail_re(t_lo, x_lo, z_lo, dt_full, ev, *, ext_params=None, _orig=orig_re):
+                if ev.name == "early_root":
+                    raise RuntimeError("Injected explicit failure on early_root")
+                return _orig(t_lo, x_lo, z_lo, dt_full, ev, ext_params=ext_params)
+
+            coupler_bad.solver.refine_event = _fail_re  # type: ignore[method-assign]
+
+        res_bad = coupler_bad.run(t_end_s=1.0)
+        assert res_bad.macro_result.termination.status == "numerical_failure"
+        assert res_bad.macro_result.termination.classification == "numerical"
+        assert res_bad.macro_result.termination.event_name is None
+
+
+def test_aligned_mpl_thickness_and_shared_d_o2_exact_series_resistance_identity() -> None:
+    """When network MPL thickness matches macro stack (30 um), 1D macro resistance equals 3D PNM resistance."""
+    net = build_cl_mpl_composite(
+        n_pores_cl=250, n_pores_mpl=350, cl_thickness_m=10.0e-6, mpl_thickness_m=30.0e-6, seed=42
+    )
+    model = MacroModel("tajiri2007_minus20c_calibrated", overrides={"macro.lambda_init": 2.9})
+    coupler = OnlineMacroMicroCoupler(
+        model,
+        net,
+        coupling_config=OnlineCouplingConfig(
+            coupling_mode="picard_tight",
+            zero_ice_calibration_mode="absolute",
+            solve_reactive_o2_diagnostic=False,
+        ),
+    )
+    sm = coupler.slice_map
+    t_val = 253.15
+    p_val = 101325.0
+    d_mol_macro = float(model.params.evaluate("gas.diffusivity.o2", t_val, p_val, model.params))
+    slab_area = float(net.domain_size_m[0] * net.domain_size_m[1])
+    lz_net = float(net.domain_size_m[2])
+    dx_macro = model.stack.dx_m[np.asarray(sm.coupled_cell_indices, dtype=int)]
+    assert np.allclose(dx_macro, sm.slice_thickness_m, rtol=1e-12)
+
+    for si_level in (0.0, 0.35):
+        d_raw, _, d_glob, _, _ = coupler._evaluate_micro_raw(
+            t_slice=np.full(sm.n_slices, t_val),
+            p_slice=np.full(sm.n_slices, p_val),
+            s_l_slice=np.zeros(sm.n_slices),
+            s_i_slice=np.full(sm.n_slices, si_level),
+            eta_ccl_slice=np.full(sm.n_ccl_slices, -0.4),
+            c_o2_gdl_mpl=10.0,
+            solve_reactive=False,
+        )
+        r_macro_series = float(np.sum(dx_macro / (slab_area * d_mol_macro * d_raw)))
+        r_3d_net = lz_net / (slab_area * d_mol_macro * d_glob)
+        assert r_macro_series / r_3d_net == pytest.approx(1.0, rel=1e-10)
+
+
+def test_cathode_cl_mpl_scoped_closures_do_not_alter_anode_or_gdl() -> None:
+    """Scoped cathode_cl_mpl_closures must leave anode and GDL diffusivity/ECSA untouched."""
+    base = MacroModel("tajiri2007_minus20c_calibrated")
+    scoped = MacroModel(
+        "tajiri2007_minus20c_calibrated",
+        cathode_cl_mpl_closures={
+            "gas.effective_diffusivity_factor": lambda eps, sl, si, r_p=None, params=None: 0.01,
+            "electrochem.ecsa_availability": lambda si, sl=0.0, params=None: 0.25,
+        },
+    )
+    x0 = base.initial_differential_state()
+    z0_b = MacroSolver(base).initialize_algebraic(x0)
+    z0_s = MacroSolver(scoped).initialize_algebraic(x0)
+    ev_b = base.evaluate_system(0.0, x0, z0_b)
+    ev_s = scoped.evaluate_system(0.0, x0, z0_s)
+    # Anode H2 transport rate and anode Faradaic current are unaffected because
+    # anode cells keep base Bruggeman & ECSA closures
+    h2_slc = base.registry.diff_fields["q_h2"].slc
+    np.testing.assert_allclose(ev_b.ode[h2_slc], ev_s.ode[h2_slc], rtol=1e-12, atol=1e-12)
+    an_cl = np.flatnonzero(base.stack.is_anode_cl)
+    np.testing.assert_allclose(
+        np.asarray([float(ev_b.observables["j_rxn"][j]) for j in an_cl]),
+        np.asarray([float(ev_s.observables["j_rxn"][j]) for j in an_cl]),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+    # Cathode voltage shifts because cathode CL/MPL closures were applied
+    assert abs(float(ev_b.voltage_v) - float(ev_s.voltage_v)) > 0.01

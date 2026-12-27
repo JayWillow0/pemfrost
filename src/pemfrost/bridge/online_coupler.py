@@ -53,7 +53,6 @@ from pemfrost.physics.constants import FARADAY, M_O2, T_MELT_WATER
 from pemfrost.physics.phase_change import freeze_temperature_gibbs_thomson
 from pemfrost.physics.transport import (
     bosanquet_diffusivity,
-    d_o2_power_law,
     water_density_ice_constant,
     water_density_liquid_constant,
 )
@@ -277,17 +276,26 @@ def build_spatial_slice_map(
             is_cl_list.append(is_cl)
 
     cl_mask = network.region_mask("CL")
+    z_ifaces = network.metadata.get("z_interfaces_m")
     if use_mpl:
         mpl_mask = network.region_mask("MPL")
-        # Interface z coordinate separating CL and MPL in the micro network
-        z_cl_max = float(np.max(z_p[cl_mask]))
-        z_mpl_min = float(np.min(z_p[mpl_mask]))
-        z_iface = 0.5 * (z_cl_max + z_mpl_min)
+        # Prefer exact geometric CL/MPL interface from network metadata when present
+        if isinstance(z_ifaces, (list, tuple)) and len(z_ifaces) >= 2:
+            z_iface = float(z_ifaces[1])
+        else:
+            z_cl_max = float(np.max(z_p[cl_mask]))
+            z_mpl_min = float(np.min(z_p[mpl_mask]))
+            z_iface = 0.5 * (z_cl_max + z_mpl_min)
         z_top = float(network.domain_size_m[2])
         _partition_region(ccl_idx, cl_mask, 0.0, z_iface, is_cl=True)
         _partition_region(cmpl_idx, mpl_mask, z_iface, z_top, is_cl=False)
     else:
-        z_cl_top = float(np.max(z_p[cl_mask])) if has_micro_mpl else float(network.domain_size_m[2])
+        if has_micro_mpl and isinstance(z_ifaces, (list, tuple)) and len(z_ifaces) >= 2:
+            z_cl_top = float(z_ifaces[1])
+        else:
+            z_cl_top = (
+                float(np.max(z_p[cl_mask])) if has_micro_mpl else float(network.domain_size_m[2])
+            )
         _partition_region(ccl_idx, cl_mask, 0.0, z_cl_top, is_cl=True)
 
     z_edges = np.asarray(z_edges_list, dtype=float)
@@ -517,6 +525,28 @@ def _solve_reactive_o2_diagnostic(
     return i_app, rel_res, c_o2
 
 
+@dataclass
+class _PicardSubstepResult:
+    """Side-effect-free result of one candidate in-step Picard substep."""
+
+    converged: bool
+    overflow_event_triggered: bool
+    x_end: np.ndarray
+    z_end: np.ndarray
+    q_step: np.ndarray
+    diag_end: dict[str, Any]
+    p_used: np.ndarray
+    p_end: np.ndarray
+    pic_res: float
+    n_iters: int
+    n_micro_updates: int
+    d_glob: float
+    i_mic: float
+    o2_res: float
+    gt_unfrozen: float
+    error: Exception | None = None
+
+
 class OnlineMacroMicroCoupler:
     """In-time-step two-way online coupler orchestrating ``MacroSolver`` and ``PorousNetwork``."""
 
@@ -567,6 +597,8 @@ class OnlineMacroMicroCoupler:
         # Precompute throat-to-slice z-overlap weights for exact Dirichlet energy partitioning
         self._throat_slice_weights = self._build_throat_slice_weights()
         self._last_gt_unfrozen_fraction: float = 0.0
+        self._last_projection_initial_mass_kg: float = 0.0
+        self._last_projection_mass_rel_residual: float = 0.0
         self._dry_slice_tort_ratio: np.ndarray = np.ones(self.slice_map.n_slices, dtype=float)
         self._dry_diag_throat_scale: np.ndarray = np.ones(network.n_throats, dtype=float)
 
@@ -581,6 +613,14 @@ class OnlineMacroMicroCoupler:
             )
             self._dry_diag_throat_scale = self._throat_slice_weights @ slice_scale
         self._last_micro_state: dict[str, Any] = {}
+
+    def _eval_d_mol_o2(self, temperature_k: float, pressure_pa: float) -> float:
+        """Evaluate O2 molecular diffusivity using the active macroscale closure."""
+        return float(
+            self.model.params.evaluate(
+                "gas.diffusivity.o2", temperature_k, pressure_pa, self.model.params
+            )
+        )
 
     def _build_throat_slice_weights(self) -> np.ndarray:
         """Compute fractional through-plane z-overlap matrix ``W[t, k]`` with unit row sums."""
@@ -692,11 +732,14 @@ class OnlineMacroMicroCoupler:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Deterministically map 1D slice saturations to per-pore saturations without hysteresis.
 
-        Raises :class:`ParameterError` on out-of-bounds macro saturations (no silent
-        clipping). When ``use_gibbs_thomson=True`` excludes small nanopores at warm
-        subzero temperatures so eligible frozen void is smaller than ``s_i_slice``,
-        the unfrozen excess is conserved as supercooled liquid water in the remaining
-        nanopores and recorded in ``self._last_gt_unfrozen_fraction``.
+        Raises :class:`ParameterError` on out-of-bounds macro saturations beyond a
+        ``1e-6`` floating-point input sanitization tolerance (which guards BDF
+        round-off noise near zero solely during micro projection and never mutates
+        macroscale DAE state). When ``use_gibbs_thomson=True`` excludes small
+        nanopores at warm subzero temperatures so eligible frozen void is smaller
+        than ``s_i_slice``, the unfrozen ice excess is converted to supercooled
+        liquid using exact water mass conservation (``rho_i / rho_l``) and recorded
+        in ``self._last_gt_unfrozen_fraction``.
         """
         s_l_arr = np.asarray(s_l_slice, dtype=float)
         s_i_arr = np.asarray(s_i_slice, dtype=float)
@@ -720,6 +763,8 @@ class OnlineMacroMicroCoupler:
         s_i_pore = np.zeros(n_p, dtype=float)
         s_l_pore = np.zeros(n_p, dtype=float)
         max_gt_unfrozen = 0.0
+        total_req_mass_kg = 0.0
+        total_act_mass_kg = 0.0
 
         for k in range(self.slice_map.n_slices):
             ordered = self._slice_sorted_pores[k]
@@ -727,11 +772,17 @@ class OnlineMacroMicroCoupler:
             if v_slice <= 0.0:
                 continue
 
+            tk = float(t_slice[k])
+            rho_l = float(water_density_liquid_constant(tk))
+            rho_i = float(water_density_ice_constant(tk))
+            total_req_mass_kg += v_slice * (
+                rho_l * float(s_l_clean[k]) + rho_i * float(s_i_clean[k])
+            )
+
             # 1. Assign ice strictly to pores below their Gibbs-Thomson freezing temperature
             target_vi = float(s_i_clean[k]) * v_slice
             rem_vi = target_vi
             if rem_vi > 1e-30:
-                tk = float(t_slice[k])
                 for pid in ordered:
                     if rem_vi <= 1e-30:
                         break
@@ -745,12 +796,14 @@ class OnlineMacroMicroCoupler:
                         s_i_pore[pid] = rem_vi / vp
                         rem_vi = 0.0
 
-            # Preserve total slice water volume when Gibbs-Thomson keeps nanopores supercooled
+            # Conserve exact water mass when Gibbs-Thomson keeps nanopores supercooled
+            rem_vl_from_ice = 0.0
             if rem_vi > 1e-30:
                 max_gt_unfrozen = max(max_gt_unfrozen, rem_vi / v_slice)
+                rem_vl_from_ice = rem_vi * (rho_i / rho_l)
 
-            # 2. Assign liquid water (+ any GT-unfrozen excess) into remaining unfrozen void
-            target_vl = float(s_l_clean[k]) * v_slice + rem_vi
+            # 2. Assign liquid water (+ mass-equivalent GT-unfrozen liquid) into remaining void
+            target_vl = float(s_l_clean[k]) * v_slice + rem_vl_from_ice
             rem_vl = target_vl
             if rem_vl > 1e-30:
                 for pid in ordered:
@@ -772,7 +825,17 @@ class OnlineMacroMicroCoupler:
                     f"(unplaced fraction={rem_vl / v_slice:.4e})."
                 )
 
+            total_act_mass_kg += float(
+                np.sum(vol[ordered] * (rho_l * s_l_pore[ordered] + rho_i * s_i_pore[ordered]))
+            )
+
         self._last_gt_unfrozen_fraction = max_gt_unfrozen
+        self._last_projection_initial_mass_kg = total_req_mass_kg
+        self._last_projection_mass_rel_residual = (
+            abs(total_act_mass_kg - total_req_mass_kg) / total_req_mass_kg
+            if total_req_mass_kg > 1e-30
+            else 0.0
+        )
         return s_l_pore, s_i_pore
 
     def _evaluate_micro_raw(
@@ -800,12 +863,14 @@ class OnlineMacroMicroCoupler:
         if s_l_pore_override is not None and s_i_pore_override is not None:
             s_l_pore = s_l_pore_override
             s_i_pore = s_i_pore_override
+            self._last_projection_initial_mass_kg = 0.0
+            self._last_projection_mass_rel_residual = 0.0
         else:
             s_l_pore, s_i_pore = self._assign_slice_saturations(t_slice, s_l_slice, s_i_slice)
 
         t_mean = float(np.mean(t_slice))
         p_mean = float(np.mean(p_slice))
-        d_mol = float(d_o2_power_law(t_mean, p_mean))
+        d_mol = self._eval_d_mol_o2(t_mean, p_mean)
 
         r_eff, t_open = evaluate_ice_growth_rule(
             net, s_i_pore, s_l_pore, rule=cfg.ice_growth_rule, r_mol_m=R_MOL_O2_M
@@ -817,6 +882,7 @@ class OnlineMacroMicroCoupler:
             temperature_k=t_mean,
             pressure_pa=p_mean,
             conductance_model=cfg.conductance_model,
+            d_mol_o2_fn=self._eval_d_mol_o2,
         )
         tpb_kwargs: dict[str, float] | None = (
             {"beta_ice": cfg.tpb_beta_ice, "beta_liquid": cfg.tpb_beta_liquid}
@@ -979,10 +1045,10 @@ class OnlineMacroMicroCoupler:
         frz = FreezingResult(
             s_i_pore=s_i_pore,
             s_l_pore=s_l_pore,
-            initial_mass_kg=0.0,
+            initial_mass_kg=float(self._last_projection_initial_mass_kg),
             final_pore_mass_kg=float(np.sum(vol * (rho_l * s_l_pore + rho_i * s_i_pore))),
             vented_mass_kg=0.0,
-            mass_rel_residual=0.0,
+            mass_rel_residual=float(self._last_projection_mass_rel_residual),
             displaced_liquid_volume_m3=0.0,
             n_pores_expanded=0,
         )
@@ -1030,7 +1096,14 @@ class OnlineMacroMicroCoupler:
         idx_ccl = np.asarray(sm.ccl_cell_indices, dtype=np.int64)
 
         t_slice = diag["T"][idx_all]
-        p_slice = diag["P_gas"][idx_all]
+        if self.model.gas_transport_mode == "darcy_pressure":
+            p_slice = diag["P_gas"][idx_all]
+        else:
+            p_slice = np.full(
+                idx_all.size,
+                self.model.params.get_constant("macro.p_cathode"),
+                dtype=float,
+            )
         s_l_slice = diag["s_l"][idx_all]
         s_i_slice = diag["s_i"][idx_all]
         eta_ccl = diag["eta_cell"][idx_ccl]
@@ -1055,6 +1128,350 @@ class OnlineMacroMicroCoupler:
 
         f_ecsa = np.clip(f_raw, cfg.ecsa_floor, 1.0)
         return d_o2_rel, f_ecsa, d_glob, i_micro, o2_res
+
+    def _solve_picard_substep(
+        self,
+        t_start: float,
+        dt_sub: float,
+        x_start: np.ndarray,
+        z_start_base: np.ndarray,
+        diag_start: dict[str, Any],
+        p_init: np.ndarray,
+        p_at_z_start: np.ndarray,
+        *,
+        max_iter: int | None = None,
+        picard_tol: float | None = None,
+    ) -> _PicardSubstepResult:
+        """Solve one candidate in-step Picard fixed-point substep without side effects."""
+        cfg = self.config
+        idx_all = np.asarray(self.slice_map.coupled_cell_indices, dtype=np.int64)
+        n_max = cfg.picard_max_iter if max_iter is None else max_iter
+        tol = cfg.picard_tol if picard_tol is None else picard_tol
+
+        p_iter = p_init.copy()
+        p_step_used = p_init.copy()
+        z_start = z_start_base
+        step_failed = False
+        picard_converged = False
+        overflow_event_triggered = False
+        fail_exc: Exception | None = None
+        n_iters = 0
+        n_updates = 0
+        last_pic_res = float("inf")
+        trial_d_glob = 0.0
+        trial_i_mic = 0.0
+        trial_o2_res = 0.0
+        trial_gt_unfrozen = 0.0
+        x_next = x_start
+        z_next = z_start_base
+        q_step = np.zeros(12, dtype=float)
+        diag_next = diag_start
+
+        prev_pic_res = float("inf")
+        prev_d_star: np.ndarray | None = None
+        prev_f_star: np.ndarray | None = None
+
+        for it in range(n_max):
+            n_iters = it + 1
+            try:
+                if it > 0 or not np.allclose(p_iter, p_at_z_start):
+                    z_start = self.solver.reinitialize_algebraic(
+                        x_start, z_start_base, ext_params=p_iter, t_s=t_start
+                    )
+                else:
+                    z_start = z_start_base
+                x_trial, z_trial, q_trial, diag_trial = self.solver.step_once(
+                    t_start, dt_sub, x_start, z_start, ext_params=p_iter
+                )
+                if not (
+                    np.isfinite(diag_trial["voltage_v"])
+                    and np.isfinite(diag_trial["max_total_sat"])
+                ):
+                    raise SolverConvergenceError(
+                        f"Non-finite diagnostics at t={t_start + dt_sub:.6g}s."
+                    )
+            except (
+                RuntimeError,
+                ValueError,
+                ArithmeticError,
+                SolverConvergenceError,
+                ParameterError,
+            ) as exc:
+                step_failed = True
+                fail_exc = exc
+                break
+
+            # Layered overflow protection: if a trial step crosses s_i + s_l > 1,
+            # let terminal pore-blockage / pore-overflow events refine cleanly or
+            # back off dt instead of crashing the simulation with ParameterError.
+            slice_tot_sat = diag_trial["s_i"][idx_all] + diag_trial["s_l"][idx_all]
+            if bool(np.any(slice_tot_sat > 1.0 + 1e-6)) or bool(
+                np.any(diag_trial["s_i"][idx_all] < -1e-6)
+                or np.any(diag_trial["s_l"][idx_all] < -1e-6)
+            ):
+                trial_triggered = [
+                    ev
+                    for ev in self.model.events
+                    if ev.terminal
+                    and ev.indicator(diag_trial) <= 0.0
+                    and (ev.indicator(diag_start) > 0.0 or t_start == 0.0)
+                ]
+                if (
+                    dt_sub > self.solver_options.dt_min_s * 1.01
+                    and float(np.max(slice_tot_sat)) > 1.0 + 1e-4
+                ):
+                    step_failed = True
+                    fail_exc = ParameterError(
+                        f"Trial step overshot pore saturation limit "
+                        f"(max s_i+s_l={float(np.max(slice_tot_sat)):.6f})."
+                    )
+                    break
+                if trial_triggered:
+                    x_next, z_next, q_step, diag_next = x_trial, z_trial, q_trial, diag_trial
+                    p_step_used = p_iter.copy()
+                    overflow_event_triggered = True
+                    break
+
+            try:
+                d_star, f_star, d_g_tr, i_m_tr, o2_r_tr = self.evaluate_micro_feedback(diag_trial)
+            except (
+                RuntimeError,
+                ValueError,
+                ArithmeticError,
+                SolverConvergenceError,
+                ParameterError,
+            ) as exc:
+                step_failed = True
+                fail_exc = exc
+                break
+
+            n_updates += 1
+            trial_d_glob = d_g_tr
+            trial_i_mic = i_m_tr
+            trial_o2_res = o2_r_tr
+            trial_gt_unfrozen = self._last_gt_unfrozen_fraction
+
+            d_cur, f_cur = self._unpack_ext_params(p_iter)
+            res_d = float(
+                np.max(
+                    np.abs(d_star - d_cur) / np.maximum(np.maximum(d_star, d_cur), cfg.d_rel_floor)
+                )
+            )
+            res_f = float(
+                np.max(
+                    np.abs(f_star - f_cur) / np.maximum(np.maximum(f_star, f_cur), cfg.ecsa_floor)
+                )
+            )
+            pic_res = max(res_d, res_f)
+            last_pic_res = pic_res
+
+            # Target-stability adaptive relaxation:
+            # - After a discrete throat-plugging step jump, G(p) = (d*, f*) is
+            #   nearly stationary (delta_G << pic_res), so taking alpha = 1.0
+            #   lands directly on the post-jump fixed point in 2-3 iterations
+            #   instead of crawling geometrically at relax_alpha^k.
+            # - Keep damping (relax_alpha) on the first probe of a large jump
+            #   or whenever G(p) itself moves significantly / oscillates.
+            if prev_d_star is not None and prev_f_star is not None:
+                dg_d = float(
+                    np.max(
+                        np.abs(d_star - prev_d_star)
+                        / np.maximum(np.maximum(d_star, prev_d_star), cfg.d_rel_floor)
+                    )
+                )
+                dg_f = float(
+                    np.max(
+                        np.abs(f_star - prev_f_star)
+                        / np.maximum(np.maximum(f_star, prev_f_star), cfg.ecsa_floor)
+                    )
+                )
+                target_drift = max(dg_d, dg_f)
+                if target_drift <= 0.25 * pic_res or (
+                    pic_res < 0.08 and pic_res < 0.8 * prev_pic_res
+                ):
+                    alpha_eff = 1.0
+                else:
+                    alpha_eff = cfg.relax_alpha
+            else:
+                alpha_eff = 1.0 if pic_res < 0.08 else cfg.relax_alpha
+
+            prev_pic_res = pic_res
+            prev_d_star = d_star
+            prev_f_star = f_star
+
+            d_upd = alpha_eff * d_star + (1.0 - alpha_eff) * d_cur
+            f_upd = alpha_eff * f_star + (1.0 - alpha_eff) * f_cur
+            p_next = self._pack_ext_params(d_upd, f_upd)
+
+            x_next, z_next, q_step, diag_next = x_trial, z_trial, q_trial, diag_trial
+            p_step_used = p_iter.copy()
+            p_iter = p_next
+            if pic_res <= tol:
+                picard_converged = True
+                break
+
+        if picard_converged and not step_failed:
+            # Synchronize algebraic potentials with the converged end-of-step parameters
+            # before committing or checking terminal events.
+            try:
+                z_sync = self.solver.reinitialize_algebraic(
+                    x_next, z_next, ext_params=p_iter, t_s=t_start + dt_sub
+                )
+                diag_sync = self.solver.eval_diagnostics(
+                    t_start + dt_sub, x_next, z_sync, ext_params=p_iter
+                )
+                z_next = z_sync
+                diag_next = diag_sync
+            except (
+                RuntimeError,
+                ValueError,
+                ArithmeticError,
+                SolverConvergenceError,
+                ParameterError,
+            ) as exc:
+                picard_converged = False
+                fail_exc = exc
+
+        return _PicardSubstepResult(
+            converged=picard_converged and not step_failed,
+            overflow_event_triggered=overflow_event_triggered and not step_failed,
+            x_end=x_next,
+            z_end=z_next,
+            q_step=q_step,
+            diag_end=diag_next,
+            p_used=p_step_used,
+            p_end=p_iter,
+            pic_res=last_pic_res,
+            n_iters=n_iters,
+            n_micro_updates=n_updates,
+            d_glob=trial_d_glob,
+            i_mic=trial_i_mic,
+            o2_res=trial_o2_res,
+            gt_unfrozen=trial_gt_unfrozen,
+            error=fail_exc,
+        )
+
+    def _refine_coupled_event(
+        self,
+        t_lo: float,
+        x_lo: np.ndarray,
+        z_lo: np.ndarray,
+        diag_lo: dict[str, Any],
+        dt_full: float,
+        event: EventSpec,
+        p_lo_init: np.ndarray,
+        full_sub: _PicardSubstepResult,
+    ) -> tuple[float, _PicardSubstepResult, int, int]:
+        """Jointly refine event time and in-step Picard fixed point in ``(t_lo, t_lo + dt_full]``.
+
+        Every bisection midpoint re-solves the coupled Picard fixed point from the fixed
+        left state ``(x_lo, z_lo)`` so the accepted terminal state simultaneously satisfies
+        the event crossing bracket and ``picard_tol``. Raises :class:`SolverConvergenceError`
+        if any candidate midpoint or the final upper bracket fails to converge.
+        """
+        a = 0.0
+        b = dt_full
+        best_sub = full_sub
+        p_lo = p_lo_init.copy()
+        p_hi = full_sub.p_end.copy() if full_sub.converged else p_lo_init.copy()
+        total_iters = 0
+        total_updates = 0
+        retry_max_iter = max(self.config.picard_max_iter * 2, 12)
+
+        for _ in range(self.solver_options.event_refine_iters):
+            mid = 0.5 * (a + b)
+            if mid <= 1e-12:
+                break
+            p_guess = p_hi if best_sub.converged else p_lo
+            sub = self._solve_picard_substep(
+                t_lo,
+                mid,
+                x_lo,
+                z_lo,
+                diag_lo,
+                p_guess,
+                p_lo_init,
+            )
+            total_iters += sub.n_iters
+            total_updates += sub.n_micro_updates
+            if not sub.converged and not sub.overflow_event_triggered:
+                # Retry from left-endpoint feedback with expanded iteration budget
+                sub = self._solve_picard_substep(
+                    t_lo,
+                    mid,
+                    x_lo,
+                    z_lo,
+                    diag_lo,
+                    p_lo_init,
+                    p_lo_init,
+                    max_iter=retry_max_iter,
+                )
+                total_iters += sub.n_iters
+                total_updates += sub.n_micro_updates
+            if not sub.converged and not sub.overflow_event_triggered:
+                raise SolverConvergenceError(
+                    f"Coupled event refinement failed for '{event.name}' at "
+                    f"t={t_lo + mid:.6f} s within ({t_lo + a:.6f}, {t_lo + b:.6f}] s: "
+                    f"{sub.error or f'Picard residual={sub.pic_res:.3e}'}"
+                )
+            if event.indicator(sub.diag_end) <= 0.0:
+                b = mid
+                best_sub = sub
+                if sub.converged:
+                    p_hi = sub.p_end.copy()
+            else:
+                a = mid
+                if sub.converged:
+                    p_lo = sub.p_end.copy()
+
+        if not best_sub.converged:
+            # Final polish attempt at the narrowed upper bracket b
+            polish = self._solve_picard_substep(
+                t_lo,
+                b,
+                x_lo,
+                z_lo,
+                diag_lo,
+                p_lo,
+                p_lo_init,
+                max_iter=retry_max_iter,
+            )
+            total_iters += polish.n_iters
+            total_updates += polish.n_micro_updates
+            if polish.converged and event.indicator(polish.diag_end) <= 0.0:
+                best_sub = polish
+            else:
+                raise SolverConvergenceError(
+                    f"Coupled event upper bracket for '{event.name}' at t={t_lo + b:.6f} s "
+                    f"did not satisfy Picard convergence (res={polish.pic_res:.3e})."
+                )
+
+        # Ensure terminal snapshot/replay consistency on the committed state
+        d_chk, f_chk, d_g_chk, i_m_chk, o2_r_chk = self.evaluate_micro_feedback(best_sub.diag_end)
+        total_updates += 1
+        d_end, f_end = self._unpack_ext_params(best_sub.p_end)
+        replay_d = float(
+            np.max(
+                np.abs(d_chk - d_end)
+                / np.maximum(np.maximum(d_chk, d_end), self.config.d_rel_floor)
+            )
+        )
+        replay_f = float(
+            np.max(
+                np.abs(f_chk - f_end) / np.maximum(np.maximum(f_chk, f_end), self.config.ecsa_floor)
+            )
+        )
+        replay_res = max(replay_d, replay_f)
+        if replay_res > self.config.picard_tol:
+            raise SolverConvergenceError(
+                f"Terminal coupled replay residual {replay_res:.3e} exceeded "
+                f"picard_tol={self.config.picard_tol:.3e} for '{event.name}' at t={t_lo + b:.6f} s."
+            )
+        best_sub.pic_res = max(best_sub.pic_res, replay_res)
+        best_sub.d_glob = d_g_chk
+        best_sub.i_mic = i_m_chk
+        best_sub.o2_res = o2_r_chk
+        return t_lo + b, best_sub, total_iters, total_updates
 
     def run(
         self,
@@ -1133,6 +1550,7 @@ class OnlineMacroMicroCoupler:
 
         while t_curr < t_end_s - 1e-12:
             step_dt = min(dt, t_end_s - t_curr)
+            picard_sub: _PicardSubstepResult | None = None
 
             if cfg.coupling_mode == "explicit_event":
                 try:
@@ -1146,7 +1564,13 @@ class OnlineMacroMicroCoupler:
                         raise SolverConvergenceError(
                             f"Non-finite diagnostics at t={t_curr + step_dt:.6g}s."
                         )
-                except Exception as exc:
+                except (
+                    RuntimeError,
+                    ValueError,
+                    ArithmeticError,
+                    SolverConvergenceError,
+                    ParameterError,
+                ) as exc:
                     if step_dt > self.solver_options.dt_min_s * 1.01:
                         dt = max(step_dt * 0.5, self.solver_options.dt_min_s)
                         continue
@@ -1165,176 +1589,32 @@ class OnlineMacroMicroCoupler:
                 p_step_used = p_ext
                 step_picard_iters = 0
             else:
-                # True in-time-step Picard fixed-point iteration from (x_curr, z_curr)
-                p_iter = p_ext.copy()
-                p_step_used = p_ext
-                z_start = z_curr
-                step_failed = False
-                picard_converged = False
-                overflow_event_triggered = False
-                fail_exc: Exception | None = None
-                step_picard_iters = 0
-                last_pic_res = float("inf")
-                trial_d_glob = last_d_glob
-                trial_i_mic = last_i_mic
-                trial_o2_res = 0.0
-                trial_gt_unfrozen = 0.0
-                x_next = x_curr
-                z_next = z_curr
-                q_step = np.zeros(12, dtype=float)
-                diag_next = diag_hist[-1]
+                picard_sub = self._solve_picard_substep(
+                    t_curr,
+                    step_dt,
+                    x_curr,
+                    z_curr,
+                    diag_hist[-1],
+                    p_ext,
+                    p_ext,
+                )
+                step_picard_iters = picard_sub.n_iters
+                n_picard_total += picard_sub.n_iters
+                n_micro_updates += picard_sub.n_micro_updates
 
-                prev_pic_res = float("inf")
-                prev_d_star: np.ndarray | None = None
-                prev_f_star: np.ndarray | None = None
-                for it in range(cfg.picard_max_iter):
-                    step_picard_iters = it + 1
-                    n_picard_total += 1
-                    try:
-                        if it > 0:
-                            z_start = self.solver.reinitialize_algebraic(
-                                x_curr, z_curr, ext_params=p_iter, t_s=t_curr
-                            )
-                        x_trial, z_trial, q_trial, diag_trial = self.solver.step_once(
-                            t_curr, step_dt, x_curr, z_start, ext_params=p_iter
-                        )
-                        if not (
-                            np.isfinite(diag_trial["voltage_v"])
-                            and np.isfinite(diag_trial["max_total_sat"])
-                        ):
-                            raise SolverConvergenceError(
-                                f"Non-finite diagnostics at t={t_curr + step_dt:.6g}s."
-                            )
-                    except Exception as exc:
-                        step_failed = True
-                        fail_exc = exc
-                        break
-
-                    # Layered overflow protection: if a trial step crosses s_i + s_l > 1,
-                    # let terminal pore-blockage / pore-overflow events refine cleanly or
-                    # back off dt instead of crashing the simulation with ParameterError.
-                    slice_tot_sat = diag_trial["s_i"][idx_all] + diag_trial["s_l"][idx_all]
-                    if bool(np.any(slice_tot_sat > 1.0 + 1e-6)) or bool(
-                        np.any(diag_trial["s_i"][idx_all] < -1e-6)
-                        or np.any(diag_trial["s_l"][idx_all] < -1e-6)
-                    ):
-                        trial_triggered = [
-                            ev
-                            for ev in self.model.events
-                            if ev.terminal
-                            and ev.indicator(diag_trial) <= 0.0
-                            and (ev.indicator(diag_hist[-1]) > 0.0 or t_curr == 0.0)
-                        ]
-                        if (
-                            step_dt > self.solver_options.dt_min_s * 1.01
-                            and float(np.max(slice_tot_sat)) > 1.0 + 1e-4
-                        ):
-                            step_failed = True
-                            fail_exc = ParameterError(
-                                f"Trial step overshot pore saturation limit "
-                                f"(max s_i+s_l={float(np.max(slice_tot_sat)):.6f})."
-                            )
-                            break
-                        if trial_triggered:
-                            x_next, z_next, q_step, diag_next = (
-                                x_trial,
-                                z_trial,
-                                q_trial,
-                                diag_trial,
-                            )
-                            p_step_used = p_iter
-                            overflow_event_triggered = True
-                            break
-
-                    try:
-                        d_star, f_star, d_g_tr, i_m_tr, o2_r_tr = self.evaluate_micro_feedback(
-                            diag_trial
-                        )
-                    except Exception as exc:
-                        step_failed = True
-                        fail_exc = exc
-                        break
-
-                    n_micro_updates += 1
-                    trial_d_glob = d_g_tr
-                    trial_i_mic = i_m_tr
-                    trial_o2_res = o2_r_tr
-                    trial_gt_unfrozen = self._last_gt_unfrozen_fraction
-
-                    d_cur, f_cur = self._unpack_ext_params(p_iter)
-                    res_d = float(
-                        np.max(
-                            np.abs(d_star - d_cur)
-                            / np.maximum(np.maximum(d_star, d_cur), cfg.d_rel_floor)
-                        )
-                    )
-                    res_f = float(
-                        np.max(
-                            np.abs(f_star - f_cur)
-                            / np.maximum(np.maximum(f_star, f_cur), cfg.ecsa_floor)
-                        )
-                    )
-                    pic_res = max(res_d, res_f)
-                    last_pic_res = pic_res
-
-                    # Target-stability adaptive relaxation:
-                    # - After a discrete throat-plugging step jump, G(p) = (d*, f*) is
-                    #   nearly stationary (delta_G << pic_res), so taking alpha = 1.0
-                    #   lands directly on the post-jump fixed point in 2-3 iterations
-                    #   instead of crawling geometrically at relax_alpha^k.
-                    # - Keep damping (relax_alpha) on the first probe of a large jump
-                    #   or whenever G(p) itself moves significantly / oscillates.
-                    if prev_d_star is not None and prev_f_star is not None:
-                        dg_d = float(
-                            np.max(
-                                np.abs(d_star - prev_d_star)
-                                / np.maximum(np.maximum(d_star, prev_d_star), cfg.d_rel_floor)
-                            )
-                        )
-                        dg_f = float(
-                            np.max(
-                                np.abs(f_star - prev_f_star)
-                                / np.maximum(np.maximum(f_star, prev_f_star), cfg.ecsa_floor)
-                            )
-                        )
-                        target_drift = max(dg_d, dg_f)
-                        if target_drift <= 0.25 * pic_res or (
-                            pic_res < 0.08 and pic_res < 0.8 * prev_pic_res
-                        ):
-                            alpha_eff = 1.0
-                        else:
-                            alpha_eff = cfg.relax_alpha
-                    else:
-                        alpha_eff = 1.0 if pic_res < 0.08 else cfg.relax_alpha
-
-                    prev_pic_res = pic_res
-                    prev_d_star = d_star
-                    prev_f_star = f_star
-
-                    d_upd = alpha_eff * d_star + (1.0 - alpha_eff) * d_cur
-                    f_upd = alpha_eff * f_star + (1.0 - alpha_eff) * f_cur
-                    p_next = self._pack_ext_params(d_upd, f_upd)
-
-                    x_next, z_next, q_step, diag_next = x_trial, z_trial, q_trial, diag_trial
-                    p_step_used = p_iter
-                    p_iter = p_next
-                    if pic_res <= cfg.picard_tol:
-                        picard_converged = True
-                        break
-
-                if step_failed or (not picard_converged and not overflow_event_triggered):
+                if not picard_sub.converged and not picard_sub.overflow_event_triggered:
                     if step_dt > self.solver_options.dt_min_s * 1.01:
                         dt = max(step_dt * 0.5, self.solver_options.dt_min_s)
                         n_picard_backoffs += 1
                         continue
                     reason = (
                         f"Online Picard step failed at t={t_curr:.4f}s "
-                        f"(dt={step_dt:.4g}s): {fail_exc}"
-                        if step_failed
+                        f"(dt={step_dt:.4g}s): {picard_sub.error}"
+                        if picard_sub.error is not None
                         else (
                             f"Online Picard failed to converge within {cfg.picard_max_iter} "
                             f"iterations at t={t_curr:.4f}s (dt={step_dt:.4g}s, "
-                            f"residual={last_pic_res:.3e} > tol={cfg.picard_tol:.3e})."
+                            f"residual={picard_sub.pic_res:.3e} > tol={cfg.picard_tol:.3e})."
                         )
                     )
                     termination = TerminationInfo(
@@ -1346,13 +1626,11 @@ class OnlineMacroMicroCoupler:
                     )
                     break
 
-                if picard_converged:
-                    max_picard_res = max(max_picard_res, last_pic_res)
-                    max_o2_res = max(max_o2_res, trial_o2_res)
-                    max_gt_unfrozen = max(max_gt_unfrozen, trial_gt_unfrozen)
-                    last_d_glob = trial_d_glob
-                    last_i_mic = trial_i_mic
-                    p_ext = p_iter
+                x_next = picard_sub.x_end
+                z_next = picard_sub.z_end
+                q_step = picard_sub.q_step
+                diag_next = picard_sub.diag_end
+                p_step_used = picard_sub.p_used
 
             # Check terminal events against previous accepted step
             triggered: list[EventSpec] = []
@@ -1365,30 +1643,125 @@ class OnlineMacroMicroCoupler:
                     triggered.append(ev)
 
             if triggered:
-                try:
-                    z_ev_start = (
-                        self.solver.reinitialize_algebraic(
-                            x_curr, z_curr, ext_params=p_step_used, t_s=t_curr
+                if cfg.coupling_mode == "picard_tight":
+                    assert picard_sub is not None
+                    coupled_candidates: list[tuple[float, EventSpec, _PicardSubstepResult]] = []
+                    failed_events: list[tuple[EventSpec, Exception]] = []
+                    for ev in triggered:
+                        try:
+                            t_cand, sub_cand, ref_iters, ref_updates = self._refine_coupled_event(
+                                t_curr,
+                                x_curr,
+                                z_curr,
+                                diag_hist[-1],
+                                step_dt,
+                                ev,
+                                p_ext,
+                                picard_sub,
+                            )
+                            n_picard_total += ref_iters
+                            n_micro_updates += ref_updates
+                            coupled_candidates.append((t_cand, ev, sub_cand))
+                        except (
+                            RuntimeError,
+                            ValueError,
+                            ArithmeticError,
+                            SolverConvergenceError,
+                            ParameterError,
+                        ) as exc:
+                            failed_events.append((ev, exc))
+
+                    if failed_events:
+                        if step_dt > self.solver_options.dt_min_s * 1.01:
+                            dt = max(step_dt * 0.5, self.solver_options.dt_min_s)
+                            n_picard_backoffs += 1
+                            continue
+                        failed_names = ", ".join(ev.name for ev, _ in failed_events)
+                        termination = TerminationInfo(
+                            status="numerical_failure",
+                            classification="numerical",
+                            event_name=None,
+                            time_s=t_curr,
+                            message=(
+                                f"Coupled event refinement failed for [{failed_names}] in "
+                                f"({t_curr:.6f}, {t_curr + step_dt:.6f}] s: {failed_events[0][1]}"
+                            ),
                         )
-                        if not np.allclose(p_step_used, p_ext)
-                        else z_curr
+                        break
+
+                    t_ev, best_ev, best_sub = min(coupled_candidates, key=lambda item: item[0])
+                    t_curr = t_ev
+                    x_curr = best_sub.x_end
+                    z_curr = best_sub.z_end
+                    quad_cum = quad_cum + best_sub.q_step
+                    p_ext = best_sub.p_end
+                    max_picard_res = max(max_picard_res, best_sub.pic_res)
+                    max_o2_res = max(max_o2_res, best_sub.o2_res)
+                    max_gt_unfrozen = max(max_gt_unfrozen, best_sub.gt_unfrozen)
+                    last_d_glob = best_sub.d_glob
+                    last_i_mic = best_sub.i_mic
+                    d_ev, f_ev = self._unpack_ext_params(p_ext)
+                    times.append(t_curr)
+                    x_hist.append(x_curr.copy())
+                    z_hist.append(z_curr.copy())
+                    diag_hist.append(best_sub.diag_end)
+                    d_hist.append(d_ev)
+                    f_hist.append(f_ev)
+                    d_glob_hist.append(last_d_glob)
+                    i_mic_hist.append(last_i_mic)
+                    picard_iters_hist.append(step_picard_iters)
+                    termination = TerminationInfo(
+                        status=f"event:{best_ev.name}",
+                        classification=best_ev.classification,
+                        event_name=best_ev.name,
+                        time_s=t_curr,
+                        message=best_ev.description,
                     )
-                except Exception:
-                    z_ev_start = z_curr
-                best_t = t_curr + step_dt + 1.0
-                best_ev = triggered[0]
-                best_bundle = (t_curr + step_dt, x_next, z_next, q_step, diag_next)
+                    break
+
+                # Explicit event-triggered mode: refine with the step's frozen lagged parameters,
+                # still enforcing strict non-silent failure and earliest-event ordering.
+                explicit_candidates: list[
+                    tuple[
+                        float,
+                        EventSpec,
+                        tuple[float, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]],
+                    ]
+                ] = []
+                failed_explicit: list[tuple[EventSpec, Exception]] = []
                 for ev in triggered:
                     try:
                         bundle = self.solver.refine_event(
-                            t_curr, x_curr, z_ev_start, step_dt, ev, ext_params=p_step_used
+                            t_curr, x_curr, z_curr, step_dt, ev, ext_params=p_step_used
                         )
-                    except Exception:
-                        bundle = (t_curr + step_dt, x_next, z_next, q_step, diag_next)
-                    if bundle[0] < best_t:
-                        best_t = bundle[0]
-                        best_ev = ev
-                        best_bundle = bundle
+                        explicit_candidates.append((bundle[0], ev, bundle))
+                    except (
+                        RuntimeError,
+                        ValueError,
+                        ArithmeticError,
+                        SolverConvergenceError,
+                        ParameterError,
+                    ) as exc:
+                        failed_explicit.append((ev, exc))
+
+                if failed_explicit:
+                    if step_dt > self.solver_options.dt_min_s * 1.01:
+                        dt = max(step_dt * 0.5, self.solver_options.dt_min_s)
+                        continue
+                    failed_names = ", ".join(ev.name for ev, _ in failed_explicit)
+                    termination = TerminationInfo(
+                        status="numerical_failure",
+                        classification="numerical",
+                        event_name=None,
+                        time_s=t_curr,
+                        message=(
+                            f"Online explicit event refinement failed for [{failed_names}] in "
+                            f"({t_curr:.6f}, {t_curr + step_dt:.6f}] s: {failed_explicit[0][1]}"
+                        ),
+                    )
+                    break
+
+                _, best_ev, best_bundle = min(explicit_candidates, key=lambda item: item[0])
                 t_ev, x_ev, z_ev, q_ev, diag_ev = best_bundle
                 t_curr = t_ev
                 x_curr = x_ev
@@ -1440,7 +1813,13 @@ class OnlineMacroMicroCoupler:
                             t_curr + step_dt, x_next, z_next_sync, ext_params=p_next_ext
                         )
                         updated_explicit = True
-                    except Exception as exc:
+                    except (
+                        RuntimeError,
+                        ValueError,
+                        ArithmeticError,
+                        SolverConvergenceError,
+                        ParameterError,
+                    ) as exc:
                         if step_dt > self.solver_options.dt_min_s * 1.01:
                             dt = max(step_dt * 0.5, self.solver_options.dt_min_s)
                             continue
@@ -1471,36 +1850,18 @@ class OnlineMacroMicroCoupler:
                     last_s_i = cur_si.copy()
                     last_t = cur_t.copy()
             else:
-                # Re-sync algebraic z to converged p_ext before committing the step
-                try:
-                    z_next_sync = self.solver.reinitialize_algebraic(
-                        x_next, z_next, ext_params=p_ext, t_s=t_curr + step_dt
-                    )
-                    diag_next_sync = self.solver.eval_diagnostics(
-                        t_curr + step_dt, x_next, z_next_sync, ext_params=p_ext
-                    )
-                except Exception as exc:
-                    if step_dt > self.solver_options.dt_min_s * 1.01:
-                        dt = max(step_dt * 0.5, self.solver_options.dt_min_s)
-                        n_picard_backoffs += 1
-                        continue
-                    termination = TerminationInfo(
-                        status="numerical_failure",
-                        classification="numerical",
-                        event_name=None,
-                        time_s=t_curr,
-                        message=(
-                            f"Online Picard algebraic re-sync failed at "
-                            f"t={t_curr + step_dt:.4f}s (dt={step_dt:.4g}s): {exc}"
-                        ),
-                    )
-                    break
-
+                assert picard_sub is not None
                 t_curr += step_dt
-                x_curr = x_next
-                z_curr = z_next_sync
-                quad_cum = quad_cum + q_step
-                diag_next = diag_next_sync
+                x_curr = picard_sub.x_end
+                z_curr = picard_sub.z_end
+                quad_cum = quad_cum + picard_sub.q_step
+                diag_next = picard_sub.diag_end
+                p_ext = picard_sub.p_end
+                max_picard_res = max(max_picard_res, picard_sub.pic_res)
+                max_o2_res = max(max_o2_res, picard_sub.o2_res)
+                max_gt_unfrozen = max(max_gt_unfrozen, picard_sub.gt_unfrozen)
+                last_d_glob = picard_sub.d_glob
+                last_i_mic = picard_sub.i_mic
 
             d_rec, f_rec = self._unpack_ext_params(p_ext)
             times.append(t_curr)
