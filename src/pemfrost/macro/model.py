@@ -9,7 +9,7 @@ and diagnostics).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -92,6 +92,7 @@ class MacroModel:
         protocol: OperatingProtocol | None = None,
         phase_graph: PhaseChangeGraph | None = None,
         events: list[EventSpec] | None = None,
+        cathode_cl_mpl_closures: Mapping[str, Callable[..., Any]] | None = None,
     ) -> None:
         base_preset = load_preset(preset) if isinstance(preset, str) else preset
         if overrides:
@@ -133,6 +134,21 @@ class MacroModel:
         self._product_weights_spec = self.params["electrochem.product_water_weights"]
         if not callable(self._product_weights_spec):
             resolve_product_water_weights(self._product_weights_spec)
+
+        # Optional layer-scoped closures applied exclusively to cathode CL/MPL cells
+        allowed_scoped = {"gas.effective_diffusivity_factor", "electrochem.ecsa_availability"}
+        if cathode_cl_mpl_closures is not None:
+            unknown = set(cathode_cl_mpl_closures) - allowed_scoped
+            if unknown:
+                raise ParameterError(
+                    f"Unsupported cathode_cl_mpl_closures keys {sorted(unknown)}; "
+                    f"allowed keys are {sorted(allowed_scoped)}."
+                )
+            self._cathode_cl_mpl_closures: dict[str, Callable[..., Any]] = dict(
+                cathode_cl_mpl_closures
+            )
+        else:
+            self._cathode_cl_mpl_closures = {}
 
     # ------------------------------------------------------------------
     # Initial conditions (physical equilibrium at t = 0)
@@ -597,14 +613,23 @@ class MacroModel:
                 P_gas[j] = c_tot * R_GAS * tj
                 p_for_diff = P_gas[j] if self.gas_transport_mode == "darcy_pressure" else p_ref_side
 
-                d_eff_factor[j] = p.evaluate(
-                    "gas.effective_diffusivity_factor",
-                    eps_j,
-                    s_l[j],
-                    s_i[j],
-                    float(s.r_pore_m[j]),
-                    p,
-                )
+                is_ca_cl_mpl = s.cell_sides[j] == "cathode" and s.cell_kinds[j] in ("CL", "MPL")
+                if (
+                    is_ca_cl_mpl
+                    and "gas.effective_diffusivity_factor" in self._cathode_cl_mpl_closures
+                ):
+                    d_eff_factor[j] = self._cathode_cl_mpl_closures[
+                        "gas.effective_diffusivity_factor"
+                    ](eps_j, s_l[j], s_i[j], float(s.r_pore_m[j]), p)
+                else:
+                    d_eff_factor[j] = p.evaluate(
+                        "gas.effective_diffusivity_factor",
+                        eps_j,
+                        s_l[j],
+                        s_i[j],
+                        float(s.r_pore_m[j]),
+                        p,
+                    )
                 if s.has_anode_gas[j]:
                     d_v_mol = p.evaluate("gas.diffusivity.vapor_anode", tj, p_for_diff, p)
                 else:
@@ -716,7 +741,14 @@ class MacroModel:
                     "electrochem.reversible_potential", T_cell[j], p_h2_an_mean, p_o2_j, 1.0, p
                 )
                 eta_c = phi_s[j] - phi_m[j] - e_rev_j
-                ecsa_c = ov_ecsa_c[j] if j in ov_ecsa_c else self._eval_ecsa(s_i[j], s_l[j])
+                if j in ov_ecsa_c:
+                    ecsa_c = ov_ecsa_c[j]
+                elif "electrochem.ecsa_availability" in self._cathode_cl_mpl_closures:
+                    ecsa_c = self._cathode_cl_mpl_closures["electrochem.ecsa_availability"](
+                        s_i[j], s_l[j], p
+                    )
+                else:
+                    ecsa_c = self._eval_ecsa(s_i[j], s_l[j])
                 jc = self._eval_kinetics("cathode", c_o2[j], eta_c, T_cell[j], ecsa_c)
                 j_rxn[j] = jc
                 eta_cell[j] = eta_c
@@ -1079,11 +1111,12 @@ class MacroModel:
                 q_act_j = q_act[j] if use_act else 0.0
                 q_rev_j = q_rev[j] if use_rev else 0.0
 
-                # Species reaction enthalpy contribution + exact enthalpy advection - species storage drift
+                # Species reaction enthalpy contribution referenced uniformly to liquid
+                # product water (matching E_rev and q_rev HHV basis) so direct vapor
+                # injection (w_v > 0) pays M_H2O * L_vap(T) in the temperature DAE.
+                water_prod_j = s_rxn_n[j] + s_rxn_l[j] + s_rxn_v[j]
                 species_h_rxn = (
-                    s_rxn_n[j] * h_water[j]["n"]
-                    + s_rxn_l[j] * h_water[j]["l"]
-                    + s_rxn_v[j] * h_water[j]["v"]
+                    water_prod_j * h_water[j]["l"]
                     + s_rxn_h2[j] * h_gas[j]["h2"]
                     + s_rxn_o2[j] * h_gas[j]["o2"]
                 )
@@ -1181,12 +1214,8 @@ class MacroModel:
                 qdot_o2_rxn = qdot_o2_rxn + dxj * s_rxn_o2[j]
                 qdot_charge_ca = qdot_charge_ca + dxj * (-j_rxn[j])
                 e_chem_j = (-j_rxn[j]) * e_rev_cell[j] + (q_rev[j] if use_rev else 0.0)
-                sp_h_j = (
-                    s_rxn_n[j] * h_water[j]["n"]
-                    + s_rxn_l[j] * h_water[j]["l"]
-                    + s_rxn_v[j] * h_water[j]["v"]
-                    + s_rxn_o2[j] * h_gas[j]["o2"]
-                )
+                water_prod_j = s_rxn_n[j] + s_rxn_l[j] + s_rxn_v[j]
+                sp_h_j = water_prod_j * h_water[j]["l"] + s_rxn_o2[j] * h_gas[j]["o2"]
                 qdot_energy_rxn = qdot_energy_rxn + dxj * (e_chem_j + sp_h_j)
             # Keep energy quadrature synchronized when optional heat-source toggles are disabled
             if not use_ohm:

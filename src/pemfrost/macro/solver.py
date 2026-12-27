@@ -446,11 +446,21 @@ class MacroSolver:
         *,
         ext_params: np.ndarray | None = None,
     ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
-        """Refine the exact event crossing in ``(t_lo, t_lo + dt_full]`` via bisection."""
+        """Refine the exact event crossing in ``(t_lo, t_lo + dt_full]`` via bisection.
+
+        Raises :class:`SolverConvergenceError` if any bisection trial fails instead of
+        silently returning an unrefined step endpoint.
+        """
         a = 0.0
         b = dt_full
-        x_best, z_best, q_best = self._step_idas(t_lo, b, x_lo, z_lo, ext_params=ext_params)
-        diag_best = self.eval_diagnostics(t_lo + b, x_best, z_best, ext_params=ext_params)
+        try:
+            x_best, z_best, q_best = self._step_idas(t_lo, b, x_lo, z_lo, ext_params=ext_params)
+            diag_best = self.eval_diagnostics(t_lo + b, x_best, z_best, ext_params=ext_params)
+        except (RuntimeError, ValueError, ArithmeticError, SolverConvergenceError) as exc:
+            raise SolverConvergenceError(
+                f"Event refinement endpoint evaluation failed for '{event.name}' "
+                f"in ({t_lo:.6f}, {t_lo + dt_full:.6f}] s: {exc}"
+            ) from exc
 
         for _ in range(self.options.event_refine_iters):
             mid = 0.5 * (a + b)
@@ -459,9 +469,16 @@ class MacroSolver:
             try:
                 xm, zm, qm = self._step_idas(t_lo, mid, x_lo, z_lo, ext_params=ext_params)
                 dm = self.eval_diagnostics(t_lo + mid, xm, zm, ext_params=ext_params)
-            except Exception:
-                # Preserve the best valid upper bracket already confirmed to cross the event
-                break
+            except (RuntimeError, ValueError, ArithmeticError, SolverConvergenceError) as exc:
+                raise SolverConvergenceError(
+                    f"Event refinement failed for '{event.name}' at t={t_lo + mid:.6f} s "
+                    f"within confirmed bracket ({t_lo + a:.6f}, {t_lo + b:.6f}] s: {exc}"
+                ) from exc
+            if not (np.isfinite(dm["voltage_v"]) and np.isfinite(dm["max_total_sat"])):
+                raise SolverConvergenceError(
+                    f"Non-finite diagnostics during event refinement for '{event.name}' "
+                    f"at t={t_lo + mid:.6f} s within ({t_lo + a:.6f}, {t_lo + b:.6f}] s."
+                )
             if event.indicator(dm) <= 0.0:
                 b = mid
                 x_best, z_best, q_best, diag_best = xm, zm, qm, dm
@@ -576,19 +593,54 @@ class MacroSolver:
                     triggered.append(ev)
 
             if triggered:
-                # Refine earliest crossing among all triggered terminal events
-                best_t = t_curr + step_dt + 1.0
-                best_ev = triggered[0]
-                best_bundle = (t_curr + step_dt, x_next, z_next, q_step, diag_next)
+                # Refine all triggered terminal events without silent fallback: if any candidate
+                # root fails to refine, back off dt to isolate the earliest crossing cleanly,
+                # or terminate with numerical_failure preserving 0..t_curr if unrecoverable.
+                refined_candidates: list[
+                    tuple[
+                        float,
+                        EventSpec,
+                        tuple[float, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]],
+                    ]
+                ] = []
+                failed_candidates: list[tuple[EventSpec, Exception]] = []
                 for ev in triggered:
                     try:
                         bundle = self._refine_event(t_curr, x_curr, z_curr, step_dt, ev)
-                    except Exception:
-                        bundle = (t_curr + step_dt, x_next, z_next, q_step, diag_next)
-                    if bundle[0] < best_t:
-                        best_t = bundle[0]
-                        best_ev = ev
-                        best_bundle = bundle
+                        refined_candidates.append((bundle[0], ev, bundle))
+                    except (
+                        RuntimeError,
+                        ValueError,
+                        ArithmeticError,
+                        SolverConvergenceError,
+                    ) as exc:
+                        failed_candidates.append((ev, exc))
+
+                if failed_candidates:
+                    if step_dt > self.options.dt_min_s * 1.01:
+                        dt = max(step_dt * 0.5, self.options.dt_min_s)
+                        n_substep_backoffs += 1
+                        continue
+                    if t_curr > times[-1] + 1e-12:
+                        times.append(t_curr)
+                        x_hist.append(x_curr.copy())
+                        z_hist.append(z_curr.copy())
+                        diag_hist.append(last_diag)
+                    failed_names = ", ".join(ev.name for ev, _ in failed_candidates)
+                    first_err = failed_candidates[0][1]
+                    termination = TerminationInfo(
+                        status="numerical_failure",
+                        classification="numerical",
+                        event_name=None,
+                        time_s=t_curr,
+                        message=(
+                            f"Event refinement failed for [{failed_names}] in "
+                            f"({t_curr:.6f}, {t_curr + step_dt:.6f}] s: {first_err}"
+                        ),
+                    )
+                    break
+
+                _, best_ev, best_bundle = min(refined_candidates, key=lambda item: item[0])
                 t_ev, x_ev, z_ev, q_ev, diag_ev = best_bundle
                 t_curr = t_ev
                 x_curr = x_ev
@@ -823,6 +875,7 @@ def solve_macro(
     protocol: Any = None,
     phase_graph: Any = None,
     events: list[EventSpec] | None = None,
+    cathode_cl_mpl_closures: Any = None,
     solver_options: SolverOptions | None = None,
     t_eval_s: np.ndarray | None = None,
 ) -> SimulationResult:
@@ -834,6 +887,7 @@ def solve_macro(
         protocol=protocol,
         phase_graph=phase_graph,
         events=events,
+        cathode_cl_mpl_closures=cathode_cl_mpl_closures,
     )
     solver = MacroSolver(model, options=solver_options)
     return solver.solve(t_end_s=t_end_s, t_eval_s=t_eval_s)

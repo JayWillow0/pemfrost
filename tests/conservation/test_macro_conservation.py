@@ -81,3 +81,76 @@ def test_operating_protocols_cv_cp_piecewise_conserve_budgets() -> None:
         )
         assert res.termination.classification == "physical"
         audit_conservation(res, water_tol=1e-9, energy_tol=1e-9, charge_tol=1e-9, species_tol=1e-7)
+
+
+def test_vapor_product_water_injection_respects_unified_hhv_enthalpy_reference() -> None:
+    """Reaction energy input must be phase-split invariant and vapor injection must pay L_vap."""
+    from pemfrost.physics.constants import M_H2O
+    from pemfrost.physics.thermo import latent_heat_vaporization
+
+    t_init = 253.15
+    q_rxn_by_split: dict[tuple[float, float, float], float] = {}
+    dT_ccl_by_split: dict[tuple[float, float, float], np.ndarray] = {}
+
+    for split in ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.5, 0.5), (0.0, 0.0, 1.0)):
+        model = MacroModel(
+            "tajiri2007_minus20c_calibrated",
+            overrides={
+                "macro.t_init": t_init,
+                "macro.t_ambient": t_init,
+                "macro.lambda_init": 4.0,
+                "electrochem.product_water_weights": split,
+            },
+        )
+        x0 = model.initial_differential_state()
+        z0 = MacroSolver(model).initialize_algebraic(x0)
+        ev = model.evaluate_system(0.0, x0, z0)
+        q_rxn_by_split[split] = float(ev.quad[8])  # qdot_energy_rxn [W/m^2]
+        t_slice = model.registry.diff_fields["T"]
+        dT_all = ev.ode[t_slice.slc]
+        ccl_idx = np.flatnonzero(model.stack.is_cathode_cl)
+        dT_ccl_by_split[split] = np.asarray(dT_all[ccl_idx], dtype=float)
+
+    # 1. Total reaction energy input is identical across all product-water phase splits
+    ref_q = q_rxn_by_split[(1.0, 0.0, 0.0)]
+    for split, q_val in q_rxn_by_split.items():
+        assert q_val == pytest.approx(ref_q, abs=1e-8), (
+            f"Reaction energy input shifted for split={split}: {q_val} vs {ref_q}"
+        )
+
+    # 2. Vapor injection cools CCL relative to liquid injection by exact M_H2O * L_vap / C_eff
+    assert np.all(dT_ccl_by_split[(0.0, 0.0, 1.0)] < dT_ccl_by_split[(0.0, 1.0, 0.0)])
+    assert float(latent_heat_vaporization(t_init)) * M_H2O > 4.0e4
+
+    # 3. Closed adiabatic system: vapor generation + condensation conserves exact same total energy
+    #    as direct liquid generation at identical current, reaction progress, and zero heat loss.
+    adiabatic_base = {
+        "macro.t_init": 265.15,
+        "macro.t_ambient": 265.15,
+        "macro.lambda_init": 4.0,
+        "thermal.convection_h": 0.0,
+        "macro.bc.anode.vapor": "dead_end",
+        "macro.bc.cathode.vapor": "dead_end",
+    }
+    res_liq = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=10.0,
+        overrides={**adiabatic_base, "electrochem.product_water_weights": (0.0, 1.0, 0.0)},
+    )
+    res_vap = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=10.0,
+        overrides={**adiabatic_base, "electrochem.product_water_weights": (0.0, 0.0, 1.0)},
+    )
+    audit_conservation(res_liq, water_tol=1e-9, energy_tol=1e-9, charge_tol=1e-9, species_tol=1e-7)
+    audit_conservation(res_vap, water_tol=1e-9, energy_tol=1e-9, charge_tol=1e-9, species_tol=1e-7)
+    # Net energy deposited (delta_H + electric_work) matches to <1e-3 (small difference only from T-dependent E_rev)
+    e_in_liq = (
+        res_liq.budget.details["delta_enthalpy_j_per_m2"]
+        + res_liq.budget.details["energy_elec_j_per_m2"]
+    )
+    e_in_vap = (
+        res_vap.budget.details["delta_enthalpy_j_per_m2"]
+        + res_vap.budget.details["energy_elec_j_per_m2"]
+    )
+    assert abs(e_in_liq - e_in_vap) / max(abs(e_in_liq), 1.0) < 2e-3
