@@ -2,29 +2,30 @@
 
 Quantifies under strictly matched microscale closures (``throat_plugging``,
 ``bosanquet_restricted``, ``volume_saturation``, ``use_gibbs_thomson=True``,
-``relative_to_dry`` calibration, converged 61-point Mode A sweep) and an exact
-per-slice localized online parity control (``localize_cl_slices=True``) when
-one-way cell-local offline homogenization diverges from full 3D in-time-step
-two-way Picard coupling:
+``relative_to_dry`` calibration, dense 61-point Mode A sweep) and an exact
+per-slice localized online parity control (``localize_cl_slices=True``) the
+pairwise model differences across standard offline Mode A homogenization,
+localized-slice online parity, and full 3D in-time-step Picard coupling:
 
 - a: Stepped-load cold start on low-connectivity CL (Z = 4, 0.10 -> 0.30 A cm^-2
-  at t = 20 s, -20 degC), showing the runtime overprediction of the offline
-  lookup table and localized-slice control.
+  at t = 20 s, -20 degC), comparing uncoupled Bruggeman, 61-point Mode A offline,
+  localized-slice parity, and full 3D online Picard coupling.
 - b: Non-uniform spatial freezing with self-heating (T_0 = -8 degC, 0.20 A cm^-2,
-  lambda_0 = 4.0) comparing converged Mode A offline, per-slice localized online
-  parity, and full 3D online Picard coupling.
+  lambda_0 = 4.0) comparing dense 61-point Mode A offline, per-slice localized
+  online parity, and full 3D online Picard coupling.
 - c: Mechanistic slice-level audit (from panel b) comparing actual 3D non-local
   online diffusivity against cell-local offline evaluation on identical slice ice
-  saturations, isolating through-plane non-local shadowing and dynamic
-  Gibbs-Thomson pore selectivity.
-- d: Summary of sign-reversing offline runtime bias (t_online - t_offline) and peak
-  voltage error across six variable-load, connectivity, and thermal-shift regimes.
+  saturations, isolating through-plane non-local shadowing.
+- d: Summary of runtime differences (t_online - t_candidate) across six
+  variable-load, connectivity, and thermal-shift regimes.
 
-Source data are written next to the figure: ``<stem>_metrics.csv`` holds the
-per-regime run times and voltage errors, ``<stem>_slice_audit.csv`` holds the
-panel c time series, ``<stem>_grid_check.csv`` holds the 25-cell graded-CL grid
-verification, and ``<stem>_redistribution.csv`` holds the fixed-total-ice spatial
-redistribution audit.
+Source data are written next to the figure: ``<stem>_metrics.csv`` holds all
+three pairwise run-time and voltage discrepancies (250-point and exact
+continuous-time integral RMSE plus union-knot peak |dV|), ``<stem>_slice_audit.csv``
+holds the panel c time series, ``<stem>_grid_check.csv`` holds the 25-cell
+graded-CL grid verification across all three pairs, and ``<stem>_redistribution.csv``
+holds the t = 35 s spatial redistribution audit with actual MPL saturation under
+both fixed PNM ice-volume and fixed macro CL saturation-sum constraints.
 
 Usage
 -----
@@ -62,7 +63,7 @@ from pemfrost.physics.constants import P_ATM
 from pemfrost.physics.transport import d_o2_power_law_huo2019
 from pemfrost.viz import NATURE_DOUBLE_COL_IN, NATURE_PALETTE, apply_nature_style
 
-# Converged 61-point global saturation schedule resolving CL ice saturation across [0, 1]
+# Dense 61-point global saturation schedule resolving CL ice saturation across [0, 1]
 SAT_LEVELS_DENSE: tuple[float, ...] = tuple(
     sorted(
         {
@@ -89,7 +90,7 @@ def _import_plt():
 
 
 def _build_strict_parity_offline_bundle(network, *, temperature_k: float = 253.15):
-    """Build a converged Mode A offline PCHIP bundle matching pressure, beta_ice, and d_mol_o2."""
+    """Build a dense 61-point Mode A offline PCHIP bundle matching pressure, beta_ice, and d_mol_o2."""
     sweep = run_mode_a_sweep(
         network,
         sat_levels=SAT_LEVELS_DENSE,
@@ -118,6 +119,31 @@ def _voltage_discrepancy_mv(res_off, res_on) -> tuple[float, float]:
     return float(np.sqrt(np.mean(diff_mv**2))), float(np.max(diff_mv))
 
 
+def _voltage_discrepancy_detailed_mv(res_a, res_b) -> tuple[float, float, float, float, float]:
+    """Return (rmse_250, max_dv_250, integral_rmse, max_dv_union, t_common_s) in mV and s."""
+    t_a = np.asarray(res_a.times_s, dtype=float)
+    v_a = np.asarray(res_a.scalars["voltage_v"], dtype=float)
+    t_b = np.asarray(res_b.times_s, dtype=float)
+    v_b = np.asarray(res_b.scalars["voltage_v"], dtype=float)
+    t_common = min(float(t_a[-1]), float(t_b[-1]))
+    rmse_250, max_dv_250 = _voltage_discrepancy_mv(res_a, res_b)
+    if t_common <= 0.0:
+        return rmse_250, max_dv_250, 0.0, 0.0, 0.0
+    union = np.unique(
+        np.concatenate([t_a[t_a <= t_common], t_b[t_b <= t_common], np.array([0.0, t_common])])
+    )
+    va_u = np.interp(union, t_a, v_a)
+    vb_u = np.interp(union, t_b, v_b)
+    diff_mv = (va_u - vb_u) * 1.0e3
+    h = np.diff(union)
+    da = diff_mv[:-1]
+    db = diff_mv[1:]
+    mse = float(np.sum(h * (da * da + da * db + db * db) / 3.0)) / t_common
+    int_rmse = float(np.sqrt(max(mse, 0.0)))
+    max_dv_union = float(np.max(np.abs(diff_mv)))
+    return rmse_250, max_dv_250, int_rmse, max_dv_union, t_common
+
+
 # A cell-local lookup at or below this fraction of its dry value is treated as cut off.
 LOOKUP_CUTOFF_FRACTION = 0.01
 # A slice with ice saturation below this value counts as ice-free.
@@ -133,10 +159,22 @@ METRICS_FIELDNAMES: tuple[str, ...] = (
     "status_online",
     "dt_online_minus_offline_s",
     "dt_online_minus_local_slice_s",
+    "dt_local_slice_minus_offline_s",
+    "t_common_off_on_s",
+    "t_common_loc_on_s",
+    "t_common_loc_off_s",
     "voltage_rmse_mv",
+    "integral_rmse_off_on_mv",
     "rmse_local_slice_mv",
+    "integral_rmse_loc_on_mv",
+    "rmse_loc_vs_off_mv",
+    "integral_rmse_loc_off_mv",
     "max_voltage_diff_mv",
+    "max_dv_union_off_on_mv",
     "max_dv_local_slice_mv",
+    "max_dv_union_loc_on_mv",
+    "max_dv_loc_vs_off_mv",
+    "max_dv_union_loc_off_mv",
     "max_ccl_ice_gradient",
     "mode_flip",
     "mode_flip_local_slice",
@@ -271,7 +309,7 @@ def main() -> None:
     )
 
     print(
-        "1. Building composite CL+MPL networks (Z = 6 and Z = 4, 30 um MPL) and converged "
+        "1. Building composite CL+MPL networks (Z = 6 and Z = 4, 30 um MPL) and dense "
         f"{len(SAT_LEVELS_DENSE)}-pt parity tables..."
     )
     net_z6 = build_cl_mpl_composite(
@@ -359,7 +397,7 @@ def main() -> None:
     slice_audit: dict[str, dict[str, np.ndarray]] = {}
     csv_rows: list[dict[str, object]] = []
 
-    print("2. Running converged Mode A offline, localized-slice parity, and 3D online triplets...")
+    print("2. Running dense Mode A offline, localized-slice parity, and 3D online triplets...")
     for key, label, net, bundle, proto, ov, t_end in case_specs:
         res_off = solve_macro(
             preset,
@@ -389,8 +427,15 @@ def main() -> None:
             solver_options=opts,
         )
         m_on = res_on.macro_result
-        rmse_mv, max_dv_mv = _voltage_discrepancy_mv(res_off, m_on)
-        rmse_loc_mv, max_dv_loc_mv = _voltage_discrepancy_mv(res_loc, m_on)
+        rmse_mv, max_dv_mv, int_off_on, max_u_off_on, tc_off_on = _voltage_discrepancy_detailed_mv(
+            res_off, m_on
+        )
+        rmse_loc_mv, max_dv_loc_mv, int_loc_on, max_u_loc_on, tc_loc_on = (
+            _voltage_discrepancy_detailed_mv(res_loc, m_on)
+        )
+        rmse_la_mv, max_dv_la_mv, int_loc_off, max_u_loc_off, tc_loc_off = (
+            _voltage_discrepancy_detailed_mv(res_loc, res_off)
+        )
         ccl = list(res_on.slice_map.ccl_cell_indices)
         si_ccl = m_on.fields["s_i_all"][:, ccl]
         max_dsi = float(np.max(np.max(si_ccl, axis=1) - np.min(si_ccl, axis=1)))
@@ -432,6 +477,7 @@ def main() -> None:
         }
         dt_s = float(m_on.termination.time_s - res_off.termination.time_s)
         dt_loc_s = float(m_on.termination.time_s - res_loc.termination.time_s)
+        dt_la_s = float(res_loc.termination.time_s - res_off.termination.time_s)
         mode_flip = res_off.termination.status != m_on.termination.status
         mode_flip_loc = res_loc.termination.status != m_on.termination.status
 
@@ -443,10 +489,13 @@ def main() -> None:
             "bundle": bundle,
             "dt_s": dt_s,
             "dt_loc_s": dt_loc_s,
+            "dt_la_s": dt_la_s,
             "rmse_mv": rmse_mv,
             "rmse_loc_mv": rmse_loc_mv,
+            "rmse_la_mv": rmse_la_mv,
             "max_dv_mv": max_dv_mv,
             "max_dv_loc_mv": max_dv_loc_mv,
+            "max_dv_la_mv": max_dv_la_mv,
             "max_dsi": max_dsi,
             "mode_flip": mode_flip,
             "mode_flip_loc": mode_flip_loc,
@@ -462,10 +511,22 @@ def main() -> None:
                 "status_online": m_on.termination.status,
                 "dt_online_minus_offline_s": round(dt_s, 2),
                 "dt_online_minus_local_slice_s": round(dt_loc_s, 2),
+                "dt_local_slice_minus_offline_s": round(dt_la_s, 2),
+                "t_common_off_on_s": round(tc_off_on, 3),
+                "t_common_loc_on_s": round(tc_loc_on, 3),
+                "t_common_loc_off_s": round(tc_loc_off, 3),
                 "voltage_rmse_mv": round(rmse_mv, 2),
+                "integral_rmse_off_on_mv": round(int_off_on, 2),
                 "rmse_local_slice_mv": round(rmse_loc_mv, 2),
+                "integral_rmse_loc_on_mv": round(int_loc_on, 2),
+                "rmse_loc_vs_off_mv": round(rmse_la_mv, 2),
+                "integral_rmse_loc_off_mv": round(int_loc_off, 2),
                 "max_voltage_diff_mv": round(max_dv_mv, 2),
+                "max_dv_union_off_on_mv": round(max_u_off_on, 2),
                 "max_dv_local_slice_mv": round(max_dv_loc_mv, 2),
+                "max_dv_union_loc_on_mv": round(max_u_loc_on, 2),
+                "max_dv_loc_vs_off_mv": round(max_dv_la_mv, 2),
+                "max_dv_union_loc_off_mv": round(max_u_loc_off, 2),
                 "max_ccl_ice_gradient": round(max_dsi, 4),
                 "mode_flip": mode_flip,
                 "mode_flip_local_slice": mode_flip_loc,
@@ -475,7 +536,7 @@ def main() -> None:
             f"   {key:18s}: off={res_off.termination.time_s:5.2f}s ({res_off.termination.status:18s}) | "
             f"loc={res_loc.termination.time_s:5.2f}s ({res_loc.termination.status:18s}) | "
             f"on={m_on.termination.time_s:5.2f}s ({m_on.termination.status:18s}) | "
-            f"dt={dt_s:+5.2f}s | RMSE_off={rmse_mv:4.1f}mV | RMSE_loc={rmse_loc_mv:4.1f}mV"
+            f"RMSE(F-A/F-L/L-A)={rmse_mv:4.1f}/{rmse_loc_mv:4.1f}/{rmse_la_mv:4.1f}mV"
         )
 
     # Also compute uncoupled Bruggeman references for panel a and constant-load Table 5
@@ -557,8 +618,15 @@ def main() -> None:
             coupling_config=online_cfg,
             solver_options=opts,
         ).macro_result
-        rmse_off_g, max_dv_off_g = _voltage_discrepancy_mv(r_off_g, r_on_g)
-        rmse_loc_g, max_dv_loc_g = _voltage_discrepancy_mv(r_loc_g, r_on_g)
+        rmse_off_g, max_dv_off_g, int_off_g, max_u_off_g, tc_off_g = (
+            _voltage_discrepancy_detailed_mv(r_off_g, r_on_g)
+        )
+        rmse_loc_g, max_dv_loc_g, int_loc_g, max_u_loc_g, tc_loc_g = (
+            _voltage_discrepancy_detailed_mv(r_loc_g, r_on_g)
+        )
+        rmse_la_g, max_dv_la_g, int_la_g, max_u_la_g, tc_la_g = _voltage_discrepancy_detailed_mv(
+            r_loc_g, r_off_g
+        )
         grid_rows.append(
             {
                 "case": g_key,
@@ -575,10 +643,24 @@ def main() -> None:
                 "dt_online_minus_local_slice_s": round(
                     float(r_on_g.termination.time_s - r_loc_g.termination.time_s), 2
                 ),
+                "dt_local_slice_minus_offline_s": round(
+                    float(r_loc_g.termination.time_s - r_off_g.termination.time_s), 2
+                ),
+                "t_common_off_on_s": round(tc_off_g, 3),
+                "t_common_loc_on_s": round(tc_loc_g, 3),
+                "t_common_loc_off_s": round(tc_la_g, 3),
                 "rmse_offline_mv": round(rmse_off_g, 2),
+                "integral_rmse_off_on_mv": round(int_off_g, 2),
                 "rmse_local_slice_mv": round(rmse_loc_g, 2),
+                "integral_rmse_loc_on_mv": round(int_loc_g, 2),
+                "rmse_loc_vs_off_mv": round(rmse_la_g, 2),
+                "integral_rmse_loc_off_mv": round(int_la_g, 2),
                 "max_dv_offline_mv": round(max_dv_off_g, 2),
+                "max_dv_union_off_on_mv": round(max_u_off_g, 2),
                 "max_dv_local_slice_mv": round(max_dv_loc_g, 2),
+                "max_dv_union_loc_on_mv": round(max_u_loc_g, 2),
+                "max_dv_loc_vs_off_mv": round(max_dv_la_g, 2),
+                "max_dv_union_loc_off_mv": round(max_u_la_g, 2),
                 "mode_flip": r_off_g.termination.status != r_on_g.termination.status,
                 "mode_flip_local_slice": r_loc_g.termination.status != r_on_g.termination.status,
             }
@@ -595,18 +677,34 @@ def main() -> None:
         gw.writeheader()
         gw.writerows(grid_rows)
 
-    # 4. Fixed-total-ice spatial redistribution audit at t = 35 s of thermal_m8c_z6
-    print("4. Running fixed-total-ice spatial redistribution audit (t = 35 s warm start)...")
+    # 4. Spatial redistribution audit at t = 35 s of thermal_m8c_z6 preserving actual MPL state
+    print("4. Running t = 35 s spatial redistribution audit (actual MPL, both ice constraints)...")
     res_warm_on = results["thermal_m8c_z6"]["res_on"]
     m_warm_on = res_warm_on.macro_result
-    ccl_warm = list(res_warm_on.slice_map.ccl_cell_indices)
+    sm_warm = res_warm_on.slice_map
+    coupled_warm = list(sm_warm.coupled_cell_indices)
+    ccl_warm = list(sm_warm.ccl_cell_indices)
+    n_ccl_w = len(ccl_warm)
     idx_35 = int(np.argmin(np.abs(m_warm_on.times_s - 35.0)))
-    si_35 = m_warm_on.fields["s_i_all"][idx_35, ccl_warm].copy()
-    sl_35 = m_warm_on.fields["s_l_all"][idx_35, ccl_warm].copy()
-    t_35 = m_warm_on.fields["T_all"][idx_35, list(res_warm_on.slice_map.coupled_cell_indices)]
-    p_35 = np.full(res_warm_on.slice_map.n_slices, P_ATM, dtype=float)
+    si_all_35 = m_warm_on.fields["s_i_all"][idx_35, coupled_warm].copy()
+    sl_all_35 = m_warm_on.fields["s_l_all"][idx_35, coupled_warm].copy()
+    si_35 = si_all_35[:n_ccl_w].copy()
+    t_35 = m_warm_on.fields["T_all"][idx_35, coupled_warm]
+    p_35 = np.full(sm_warm.n_slices, P_ATM, dtype=float)
     eta_35 = m_warm_on.fields["eta_all"][idx_35, ccl_warm]
     si_tot_35 = float(np.sum(si_35))
+
+    # Actual per-slice PNM pore volumes [m^3] for exact pore-volume-conserving redistribution
+    v_cl_pnm = np.asarray(
+        [float(np.sum(net_z6.pore_volume[sm_warm.slice_pore_indices[k]])) for k in range(n_ccl_w)],
+        dtype=float,
+    )
+    v_ice_cl_actual = float(np.sum(v_cl_pnm * si_35))
+    v_ice_up_actual = float(v_cl_pnm[1] * si_35[1] + v_cl_pnm[2] * si_35[2])
+    s_mid_from_if005 = (v_ice_up_actual - v_cl_pnm[2] * 0.05) / v_cl_pnm[1]
+    s_eq_pnm = v_ice_up_actual / (v_cl_pnm[1] + v_cl_pnm[2])
+    s_if_from_mid005 = (v_ice_up_actual - v_cl_pnm[1] * 0.05) / v_cl_pnm[2]
+
     coupler_audit = OnlineMacroMicroCoupler(
         MacroModel(
             preset,
@@ -617,23 +715,51 @@ def main() -> None:
         coupling_config=online_cfg,
         solver_options=opts,
     )
-    d_dry_audit = coupler_audit._dry_pnm_d_rel[: len(ccl_warm)]
-    redist_profiles = [
-        ("actual_t35", si_35),
-        ("uniform_same_total_ice", np.full(len(ccl_warm), si_tot_35 / len(ccl_warm))),
-        ("mem_fixed_mid_heavy", np.array([si_35[0], si_tot_35 - si_35[0] - 0.05, 0.05])),
+    d_dry_audit = coupler_audit._dry_pnm_d_rel[:n_ccl_w]
+
+    redist_profiles: list[tuple[str, str, np.ndarray]] = [
+        ("actual_mpl_fixed_pnm_ice", "actual_t35", si_35),
         (
-            "mem_fixed_balanced",
+            "actual_mpl_fixed_pnm_ice",
+            "mem_fixed_mid_heavy",
+            np.array([si_35[0], s_mid_from_if005, 0.05]),
+        ),
+        (
+            "actual_mpl_fixed_pnm_ice",
+            "mem_fixed_equal_upstream",
+            np.array([si_35[0], s_eq_pnm, s_eq_pnm]),
+        ),
+        (
+            "actual_mpl_fixed_pnm_ice",
+            "mem_fixed_iface_heavy",
+            np.array([si_35[0], 0.05, s_if_from_mid005]),
+        ),
+        (
+            "actual_mpl_fixed_macro_sum",
+            "mem_fixed_mid_heavy",
+            np.array([si_35[0], si_tot_35 - si_35[0] - 0.05, 0.05]),
+        ),
+        (
+            "actual_mpl_fixed_macro_sum",
+            "mem_fixed_equal_upstream",
             np.array([si_35[0], 0.5 * (si_tot_35 - si_35[0]), 0.5 * (si_tot_35 - si_35[0])]),
         ),
-        ("mem_fixed_iface_heavy", np.array([si_35[0], 0.05, si_tot_35 - si_35[0] - 0.05])),
+        (
+            "actual_mpl_fixed_macro_sum",
+            "mem_fixed_iface_heavy",
+            np.array([si_35[0], 0.05, si_tot_35 - si_35[0] - 0.05]),
+        ),
+        (
+            "actual_mpl_fixed_macro_sum",
+            "uniform_same_macro_sum",
+            np.full(n_ccl_w, si_tot_35 / n_ccl_w),
+        ),
     ]
     redist_rows: list[dict[str, object]] = []
-    for pname, si_prof in redist_profiles:
-        si_full = np.zeros(res_warm_on.slice_map.n_slices, dtype=float)
-        sl_full = np.zeros(res_warm_on.slice_map.n_slices, dtype=float)
-        si_full[: len(ccl_warm)] = si_prof
-        sl_full[: len(ccl_warm)] = sl_35
+    for constraint_lbl, pname, si_prof in redist_profiles:
+        si_full = si_all_35.copy()
+        sl_full = sl_all_35.copy()
+        si_full[:n_ccl_w] = si_prof
         d_raw, f_raw, d_glob, _, _ = coupler_audit._evaluate_micro_raw(
             t_slice=t_35,
             p_slice=p_35,
@@ -645,20 +771,30 @@ def main() -> None:
         )
         perc_st = coupler_audit._last_micro_state["perc"]
         n_iso = int(np.sum(perc_st.pore_state == PORE_INACCESSIBLE))
-        d_norm = d_raw[: len(ccl_warm)] / np.maximum(d_dry_audit, 1e-30)
+        d_norm = d_raw[:n_ccl_w] / np.maximum(d_dry_audit, 1e-30)
+        if pname == "actual_t35":
+            # Verify exact identity with slice_audit history at t = 35 s
+            hist_d_mem = float(slice_audit["thermal_m8c_z6"]["d_online_mem"][idx_35])
+            assert abs(float(d_norm[0]) - hist_d_mem) < 1e-10, (
+                f"Redistribution actual_t35 mismatch: {float(d_norm[0])} vs {hist_d_mem}"
+            )
+        v_ice_prof = float(np.sum(v_cl_pnm * si_prof))
         redist_rows.append(
             {
+                "constraint": constraint_lbl,
                 "profile": pname,
                 "time_s": round(float(m_warm_on.times_s[idx_35]), 3),
                 "si_mem": round(float(si_prof[0]), 6),
                 "si_mid": round(float(si_prof[1]), 6),
                 "si_iface": round(float(si_prof[2]), 6),
                 "sum_si_ccl": round(float(np.sum(si_prof)), 6),
-                "d_norm_mem": round(float(d_norm[0]), 4),
-                "d_norm_mid": round(float(d_norm[1]), 4),
-                "d_norm_iface": round(float(d_norm[2]), 4),
+                "v_ice_cl_pnm_m3": f"{v_ice_prof:.6e}",
+                "v_ice_cl_rel_to_actual": round(v_ice_prof / v_ice_cl_actual, 6),
+                "d_norm_mem": round(float(d_norm[0]), 5),
+                "d_norm_mid": round(float(d_norm[1]), 5),
+                "d_norm_iface": round(float(d_norm[2]), 5),
                 "d_global_rel": round(float(d_glob), 6),
-                "f_ecsa_mem": round(float(f_raw[0]), 4),
+                "f_ecsa_mem": round(float(f_raw[0]), 6),
                 "n_isolated_pores": n_iso,
             }
         )
@@ -849,7 +985,7 @@ def main() -> None:
     ax_b.set_xlabel("Time (s)")
     ax_b.set_ylabel("Cell voltage (V)")
     ax_b.set_title(
-        r"Warm start & occupancy-path divergence ($T_0 = -8\ ^\circ$C)",
+        r"Warm start model comparison ($T_0 = -8\ ^\circ$C, $Z = 6$)",
         fontsize=7.0,
         loc="left",
         pad=4.0,
