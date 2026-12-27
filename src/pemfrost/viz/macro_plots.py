@@ -395,7 +395,7 @@ def plot_macro_huo_tajiri_comparison(
         ax_i.text(
             2.0,
             0.995,
-            "Pore-blockage threshold (0.98)",
+            r"Blockage threshold ($s_i + s_l = 0.98$)",
             fontsize=5.8,
             color=NATURE_PALETTE["neutral_dark"],
             ha="left",
@@ -690,7 +690,7 @@ def plot_online_coupling_comparison(
     ax_b.text(
         2.0,
         0.995,
-        "Blockage (0.98)",
+        r"Blockage ($s_i + s_l = 0.98$)",
         fontsize=5.6,
         color=NATURE_PALETTE["neutral_dark"],
         ha="left",
