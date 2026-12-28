@@ -1691,18 +1691,21 @@ class OnlineMacroMicroCoupler:
         # Check if any terminal event or domain guard is already violated at t = 0
         termination: TerminationInfo | None = None
         try:
+            initial_triggered: list[EventSpec] = []
             for ev in self.model.events:
                 if not ev.terminal:
                     continue
                 if _eval_event_indicator(ev, diag0, context="at initial state t=0.0 s") <= 0.0:
-                    termination = TerminationInfo(
-                        status=f"event:{ev.name}",
-                        classification=ev.classification,
-                        event_name=ev.name,
-                        time_s=0.0,
-                        message=f"{ev.description} (already satisfied at initial state t = 0 s).",
-                    )
-                    break
+                    initial_triggered.append(ev)
+            if initial_triggered:
+                first_ev = initial_triggered[0]
+                termination = TerminationInfo(
+                    status=f"event:{first_ev.name}",
+                    classification=first_ev.classification,
+                    event_name=first_ev.name,
+                    time_s=0.0,
+                    message=f"{first_ev.description} (already satisfied at initial state t = 0 s).",
+                )
         except SolverConvergenceError as exc:
             termination = TerminationInfo(
                 status="numerical_failure",
@@ -1950,6 +1953,7 @@ class OnlineMacroMicroCoupler:
                         SolverConvergenceError,
                         ParameterError,
                     ) as exc:
+                        n_failed_refinements += 1
                         failed_explicit.append((ev, exc))
 
                 if failed_explicit:

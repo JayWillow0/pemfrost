@@ -104,25 +104,66 @@ def _fingerprint_cathode_closures(
                 h.update(array_sha256(val.x).encode("utf-8"))
                 h.update(array_sha256(val.y).encode("utf-8"))
                 h.update(array_sha256(val.z).encode("utf-8"))
-        # Multi-point scalar probes (including non-zero liquid saturation and varied porosity)
-        samples: list[float] = []
-        try:
-            if key == "gas.effective_diffusivity_factor":
-                for eps_val, sl_val, si_val in gas_probes:
-                    samples.append(float(fn(eps_val, sl_val, si_val, 5.0e-8, params)))
-            elif key == "electrochem.ecsa_availability":
-                for si_val, sl_val in ecsa_probes:
-                    samples.append(float(fn(si_val, sl_val, params)))
-        except Exception:
-            samples = []
-        if samples:
-            h.update(array_sha256(np.asarray(samples, dtype=float)).encode("utf-8"))
+        # Multi-point scalar probes (fault-isolated per probe slot)
+        probe_records: list[tuple[int, str, str]] = []
+        probe_succeeded = 0
+        probe_total = 0
+        if key == "gas.effective_diffusivity_factor":
+            probe_total = len(gas_probes)
+            for idx, (eps_val, sl_val, si_val) in enumerate(gas_probes):
+                try:
+                    val = float(fn(eps_val, sl_val, si_val, 5.0e-8, params))
+                except Exception as exc:
+                    probe_records.append((idx, "error", type(exc).__name__))
+                else:
+                    if math.isfinite(val):
+                        norm_val = 0.0 if val == 0.0 else val
+                        probe_succeeded += 1
+                        probe_records.append((idx, "ok", repr(norm_val)))
+                    else:
+                        probe_records.append((idx, "nonfinite", repr(val)))
+        elif key == "electrochem.ecsa_availability":
+            probe_total = len(ecsa_probes)
+            for idx, (si_val, sl_val) in enumerate(ecsa_probes):
+                try:
+                    val = float(fn(si_val, sl_val, params))
+                except Exception as exc:
+                    probe_records.append((idx, "error", type(exc).__name__))
+                else:
+                    if math.isfinite(val):
+                        norm_val = 0.0 if val == 0.0 else val
+                        probe_succeeded += 1
+                        probe_records.append((idx, "ok", repr(norm_val)))
+                    else:
+                        probe_records.append((idx, "nonfinite", repr(val)))
+        if probe_records:
+            h.update(json.dumps(probe_records, separators=(",", ":")).encode("utf-8"))
+
+        if explicit_meta is not None:
+            if probe_total == 0:
+                scope = "metadata+tables"
+            elif probe_succeeded == probe_total:
+                scope = "metadata+tables+probes"
+            elif probe_succeeded > 0:
+                scope = "metadata+tables+probe_partial"
+            else:
+                scope = "metadata+tables+probe_failed"
+        else:
+            if probe_total == 0:
+                scope = "tables_only" if tab_names else "unprobed"
+            elif probe_succeeded == probe_total:
+                scope = "probe_only"
+            elif probe_succeeded > 0:
+                scope = "probe_partial"
+            else:
+                scope = "probe_failed"
+
         entry: dict[str, Any] = {
             "callable": qualname,
             "tables": tab_names,
-            "fingerprint_scope": (
-                "metadata+tables+probes" if explicit_meta is not None else "probe_only"
-            ),
+            "fingerprint_scope": scope,
+            "probe_succeeded": probe_succeeded,
+            "probe_total": probe_total,
             "digest": h.hexdigest(),
         }
         if explicit_meta is not None:
@@ -644,18 +685,21 @@ class MacroSolver:
         diag_hist: list[dict[str, Any]] = [diag0]
         termination: TerminationInfo | None = None
         try:
+            initial_triggered: list[EventSpec] = []
             for ev in self.model.events:
                 if not ev.terminal:
                     continue
                 if _eval_event_indicator(ev, diag0, context="at initial state t=0.0 s") <= 0.0:
-                    termination = TerminationInfo(
-                        status=f"event:{ev.name}",
-                        classification=ev.classification,
-                        event_name=ev.name,
-                        time_s=0.0,
-                        message=f"{ev.description} (already satisfied at initial state t = 0 s).",
-                    )
-                    break
+                    initial_triggered.append(ev)
+            if initial_triggered:
+                first_ev = initial_triggered[0]
+                termination = TerminationInfo(
+                    status=f"event:{first_ev.name}",
+                    classification=first_ev.classification,
+                    event_name=first_ev.name,
+                    time_s=0.0,
+                    message=f"{first_ev.description} (already satisfied at initial state t = 0 s).",
+                )
         except SolverConvergenceError as exc:
             termination = TerminationInfo(
                 status="numerical_failure",
