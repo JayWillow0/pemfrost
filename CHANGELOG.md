@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-28
+
+### Fixed
+
+- **Exhaustive initial-state terminal event checking (`pemfrost.macro.solver`, `pemfrost.bridge.online_coupler`)**:
+  - Evaluated all terminal event indicators at `t = 0` before selecting the
+    first violated finite event, so non-finite (`NaN`/`±inf`) terminal
+    indicators always classify as `numerical_failure` regardless of event
+    registration order.
+- **Fault-isolated custom closure probing (`pemfrost.macro.solver`)**:
+  - Isolated each scalar probe point in `_fingerprint_cathode_closures` so a
+    domain error on one probe does not discard valid earlier probe values,
+    recorded `probe_succeeded` and `probe_total`, and distinguished
+    `"probe_only"`, `"probe_partial"`, and `"probe_failed"` scopes.
+- **Unified failed-refinement telemetry (`pemfrost.bridge.online_coupler`)**:
+  - Incremented `n_failed_refinements` on failed frozen-parameter event
+    refinements in `explicit_event` mode as well as `picard_tight` mode
+    (while keeping `n_failed_refinement_updates == 0` for explicit mode).
+- **Explicit capillary provenance metadata (`pemfrost.bridge.upscaling`)**:
+  - Recorded `include_capillary` and `capillary_exported` explicitly in
+    `_pemfrost_closure_metadata` returned by `to_macro_closures`.
+
 ## [0.2.2] - 2026-12-27
 
 ### Added
