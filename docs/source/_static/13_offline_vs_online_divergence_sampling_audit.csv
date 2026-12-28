@@ -1,0 +1,10 @@
+audit_section,label,n_proj_grid,n_global_targets,n_distinct_cl_abscissas,max_cl_abscissa_gap,max_dup_cl_abscissa,n_dup_states_at_abscissa,dup_d_rel_min,dup_d_rel_max,dup_ecsa_min,dup_ecsa_max,status_offline,t_offline_s,dt_online_minus_offline_s,t_common_s,voltage_rmse_mv,integral_rmse_mv,max_dv_sampled_mv,max_dv_union_mv,n_evals,max_abs_pore_ice_diff,max_abs_pore_liq_diff,max_gt_unfrozen,t_cross_counterfactual_s,t_cross_resampled_online_grid_s,t_cross_native_offline_nodes_s,min_d_resampled_online_grid,min_d_native_offline_nodes
+schedule_summary,Z4_baseline_61,101,61,22,0.05280885,0.9873558,40,0.0,0.0,0.0,0.01402942,,,,,,,,,,,,,,,,,
+schedule_summary,Z6_baseline_61,101,61,21,0.05280885,0.98971048,41,0.0,0.00016345,0.0,0.01300436,,,,,,,,,,,,,,,,,
+warm_start_density_sweep,warm_z6_15pt,101,15,9,0.15842655,0.98971048,7,0.0,0.00016345,0.0,0.01300436,event:voltage_cutoff,74.73819,1.45248,74.73819,28.1905,25.0122,266.0311,266.0311,,,,,,,,,
+warm_start_density_sweep,warm_z6_61pt,101,61,21,0.05280885,0.98971048,41,0.0,0.00016345,0.0,0.01300436,event:pore_blockage,76.14094,0.04974,76.14094,19.5666,18.0143,167.3306,167.3306,,,,,,,,,
+warm_start_density_sweep,warm_z6_121pt,101,121,40,0.02640442,0.98971048,82,0.0,0.00016345,0.0,0.01300436,event:pore_blockage,76.18204,0.00863,76.18204,17.0398,15.8885,134.8705,134.8705,,,,,,,,,
+warm_start_density_sweep,warm_z6_241pt,101,241,77,0.01320221,0.98971048,165,0.0,0.00016345,0.0,0.01300436,event:pore_blockage,76.27686,-0.08619,76.19067,14.2235,13.1562,116.3837,116.3837,,,,,,,,,
+warm_start_density_sweep,warm_z6_481pt,101,481,153,0.00898659,0.98971048,329,0.0,0.00016345,0.0,0.01300436,event:pore_blockage,76.34595,-0.15528,76.19067,11.8541,11.2566,80.2547,80.2547,,,,,,,,,
+warm_start_gt_temp_replay,thermal_m8c_z6_vs_253.15K,,,,,,,,,,,,,,,,,,,195,0.0,0.0,0.0,,,,,
+warm_start_fig6c_crossing,thermal_m8c_z6_1pct_crossings,,,,,,,,,,,,76.14094,,,,,,,,,,,58.9783,58.74117,58.64736,4.039343e-04,3.562693e-04

@@ -431,7 +431,7 @@ def main() -> None:
         color=NATURE_PALETTE["teal_open"],
         lw=1.25,
         linestyle="--",
-        label="Explicit event (Δt = 0.5 s)",
+        label="Explicit event (α = 0.5, Δt = 0.5 s)",
     )
     ax_b.plot(
         exp_runs[4.0].macro_result.times_s,
@@ -439,7 +439,7 @@ def main() -> None:
         color=NATURE_PALETTE["vermilion"],
         lw=1.35,
         linestyle="-.",
-        label="Explicit event (Δt = 4.0 s)",
+        label="Explicit event (α = 0.5, Δt = 4.0 s)",
     )
     ax_b.set_xlim(55.0, 91.0)
     ax_b.set_ylim(0.610, 0.674)

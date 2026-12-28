@@ -63,7 +63,25 @@ from pemfrost.physics.constants import P_ATM
 from pemfrost.physics.transport import d_o2_power_law_huo2019
 from pemfrost.viz import NATURE_DOUBLE_COL_IN, NATURE_PALETTE, apply_nature_style
 
-# Dense 61-point global saturation schedule resolving CL ice saturation across [0, 1]
+# Coarse 15-point and dense 61-point global invasion-target schedules for Mode A sweeps
+SAT_LEVELS_SPARSE_15: tuple[float, ...] = (
+    0.0,
+    0.02,
+    0.04,
+    0.06,
+    0.08,
+    0.10,
+    0.13,
+    0.16,
+    0.19,
+    0.22,
+    0.26,
+    0.30,
+    0.40,
+    0.60,
+    0.85,
+)
+
 SAT_LEVELS_DENSE: tuple[float, ...] = tuple(
     sorted(
         {
@@ -80,6 +98,17 @@ SAT_LEVELS_DENSE: tuple[float, ...] = tuple(
 )
 
 
+def _subdivide_schedule(levels: tuple[float, ...], subdivisions: int) -> tuple[float, ...]:
+    """Subdivide each interval of ``levels`` into ``subdivisions`` equal sub-intervals."""
+    if subdivisions <= 1:
+        return levels
+    pts: list[float] = []
+    for a, b in zip(levels[:-1], levels[1:], strict=True):
+        pts.extend(np.linspace(a, b, subdivisions + 1)[:-1].tolist())
+    pts.append(levels[-1])
+    return tuple(sorted({round(float(v), 7) for v in pts}))
+
+
 def _import_plt():
     import matplotlib
 
@@ -89,11 +118,18 @@ def _import_plt():
     return plt
 
 
-def _build_strict_parity_offline_bundle(network, *, temperature_k: float = 253.15):
-    """Build a dense 61-point Mode A offline PCHIP bundle matching pressure, beta_ice, and d_mol_o2."""
+def _build_strict_parity_offline_bundle(
+    network,
+    *,
+    temperature_k: float = 253.15,
+    sat_levels: tuple[float, ...] = SAT_LEVELS_DENSE,
+    n_grid: int = 101,
+    return_sweep: bool = False,
+):
+    """Build a Mode A offline PCHIP bundle matching pressure, beta_ice, and d_mol_o2."""
     sweep = run_mode_a_sweep(
         network,
-        sat_levels=SAT_LEVELS_DENSE,
+        sat_levels=sat_levels,
         temperature_k=temperature_k,
         pressure_pa=P_ATM,
         ice_growth_rule="throat_plugging",
@@ -105,8 +141,11 @@ def _build_strict_parity_offline_bundle(network, *, temperature_k: float = 253.1
         save_snapshots=False,
         d_mol_o2_fn=lambda t_k, p_pa: float(d_o2_power_law_huo2019(t_k, p_pa)),
     )
-    table = homogenize_effective_properties(sweep, saturation_basis="cl", n_grid=101)
-    return to_macro_closures(table, diffusivity_mode="relative_to_dry", include_capillary=False)
+    table = homogenize_effective_properties(sweep, saturation_basis="cl", n_grid=n_grid)
+    bundle = to_macro_closures(table, diffusivity_mode="relative_to_dry", include_capillary=False)
+    if return_sweep:
+        return bundle, sweep
+    return bundle
 
 
 def _voltage_discrepancy_mv(res_off, res_on) -> tuple[float, float]:
@@ -318,8 +357,12 @@ def main() -> None:
     net_z4 = build_cl_mpl_composite(
         n_pores_cl=350, n_pores_mpl=500, mpl_thickness_m=30.0e-6, mean_coordination=4.0, seed=42
     )
-    bundle_z6 = _build_strict_parity_offline_bundle(net_z6, temperature_k=253.15)
-    bundle_z4 = _build_strict_parity_offline_bundle(net_z4, temperature_k=253.15)
+    bundle_z6, sweep_z6 = _build_strict_parity_offline_bundle(
+        net_z6, temperature_k=253.15, return_sweep=True
+    )
+    bundle_z4, sweep_z4 = _build_strict_parity_offline_bundle(
+        net_z4, temperature_k=253.15, return_sweep=True
+    )
     local_slice_cfg = replace(online_cfg, localize_cl_slices=True)
 
     step_low_high = PiecewiseProfile(
@@ -784,17 +827,24 @@ def main() -> None:
                 "constraint": constraint_lbl,
                 "profile": pname,
                 "time_s": round(float(m_warm_on.times_s[idx_35]), 3),
-                "si_mem": round(float(si_prof[0]), 6),
-                "si_mid": round(float(si_prof[1]), 6),
-                "si_iface": round(float(si_prof[2]), 6),
-                "sum_si_ccl": round(float(np.sum(si_prof)), 6),
-                "v_ice_cl_pnm_m3": f"{v_ice_prof:.6e}",
-                "v_ice_cl_rel_to_actual": round(v_ice_prof / v_ice_cl_actual, 6),
-                "d_norm_mem": round(float(d_norm[0]), 5),
-                "d_norm_mid": round(float(d_norm[1]), 5),
-                "d_norm_iface": round(float(d_norm[2]), 5),
-                "d_global_rel": round(float(d_glob), 6),
-                "f_ecsa_mem": round(float(f_raw[0]), 6),
+                "si_mem": round(float(si_prof[0]), 10),
+                "si_mid": round(float(si_prof[1]), 10),
+                "si_iface": round(float(si_prof[2]), 10),
+                "v_pore_cl_mem_m3": f"{float(v_cl_pnm[0]):.12e}",
+                "v_pore_cl_mid_m3": f"{float(v_cl_pnm[1]):.12e}",
+                "v_pore_cl_iface_m3": f"{float(v_cl_pnm[2]):.12e}",
+                "si_mpl_0": round(float(si_all_35[n_ccl_w]), 10),
+                "si_mpl_1": round(float(si_all_35[n_ccl_w + 1]), 10),
+                "sl_mpl_0": round(float(sl_all_35[n_ccl_w]), 10),
+                "sl_mpl_1": round(float(sl_all_35[n_ccl_w + 1]), 10),
+                "sum_si_ccl": round(float(np.sum(si_prof)), 10),
+                "v_ice_cl_pnm_m3": f"{v_ice_prof:.12e}",
+                "v_ice_cl_rel_to_actual": round(v_ice_prof / v_ice_cl_actual, 10),
+                "d_norm_mem": round(float(d_norm[0]), 10),
+                "d_norm_mid": round(float(d_norm[1]), 10),
+                "d_norm_iface": round(float(d_norm[2]), 10),
+                "d_global_rel": round(float(d_glob), 10),
+                "f_ecsa_mem": round(float(f_raw[0]), 10),
                 "n_isolated_pores": n_iso,
             }
         )
@@ -803,6 +853,169 @@ def main() -> None:
         rw = csv.DictWriter(f, fieldnames=list(redist_rows[0].keys()))
         rw.writeheader()
         rw.writerows(redist_rows)
+
+    # 5. Offline sampling resolution, warm-start density sweep, GT temperature replay, and Fig. 6c crossing audit
+    print(
+        "5. Exporting offline sampling resolution, warm-start density sweep, and GT temperature replay audit..."
+    )
+    sampling_rows: list[dict[str, object]] = []
+
+    def _summarize_sweep_cl_abscissas(sweep_obj) -> dict[str, object]:
+        cl_s = np.asarray([float(pt.ice_saturation_cl) for pt in sweep_obj.points], dtype=float)
+        d_dry = max(float(sweep_obj.points[0].d_o2_eff_z_m2_per_s), 1.0e-30)
+        d_rel = np.asarray(
+            [float(pt.d_o2_eff_z_m2_per_s) / d_dry for pt in sweep_obj.points], dtype=float
+        )
+        ecsa = np.asarray([float(pt.active_pt_ratio) for pt in sweep_obj.points], dtype=float)
+        rounded = np.round(cl_s, 10)
+        uniq, counts = np.unique(rounded, return_counts=True)
+        max_gap = float(np.max(np.diff(uniq))) if uniq.size > 1 else 0.0
+        top_idx = int(np.argmax(counts))
+        dup_mask = rounded == uniq[top_idx]
+        return {
+            "n_global_targets": len(sweep_obj.points),
+            "n_distinct_cl_abscissas": int(uniq.size),
+            "max_cl_abscissa_gap": round(max_gap, 8),
+            "max_dup_cl_abscissa": round(float(uniq[top_idx]), 8),
+            "n_dup_states_at_abscissa": int(counts[top_idx]),
+            "dup_d_rel_min": round(float(np.min(d_rel[dup_mask])), 8),
+            "dup_d_rel_max": round(float(np.max(d_rel[dup_mask])), 8),
+            "dup_ecsa_min": round(float(np.min(ecsa[dup_mask])), 8),
+            "dup_ecsa_max": round(float(np.max(ecsa[dup_mask])), 8),
+        }
+
+    for z_label, sw_obj in (("Z4_baseline_61", sweep_z4), ("Z6_baseline_61", sweep_z6)):
+        summ = _summarize_sweep_cl_abscissas(sw_obj)
+        sampling_rows.append(
+            {
+                "audit_section": "schedule_summary",
+                "label": z_label,
+                "n_proj_grid": 101,
+                **summ,
+            }
+        )
+
+    warm_ov = {"macro.lambda_init": 4.0, "macro.t_init": 265.15, "macro.t_ambient": 265.15}
+    warm_proto = ConstantCurrent(2000.0)
+    density_schedules: list[tuple[str, tuple[float, ...]]] = [
+        ("warm_z6_15pt", SAT_LEVELS_SPARSE_15),
+        ("warm_z6_61pt", SAT_LEVELS_DENSE),
+        ("warm_z6_121pt", _subdivide_schedule(SAT_LEVELS_DENSE, 2)),
+        ("warm_z6_241pt", _subdivide_schedule(SAT_LEVELS_DENSE, 4)),
+        ("warm_z6_481pt", _subdivide_schedule(SAT_LEVELS_DENSE, 8)),
+    ]
+    for d_lbl, d_sched in density_schedules:
+        if d_lbl == "warm_z6_61pt":
+            sw_cur = sweep_z6
+            r_off_cur = results["thermal_m8c_z6"]["res_off"]
+        else:
+            b_cur, sw_cur = _build_strict_parity_offline_bundle(
+                net_z6, temperature_k=253.15, sat_levels=d_sched, n_grid=101, return_sweep=True
+            )
+            r_off_cur = solve_macro(
+                preset,
+                t_end_s=95.0,
+                overrides=warm_ov,
+                protocol=warm_proto,
+                solver_options=opts,
+                cathode_cl_mpl_closures=b_cur.closures,
+            )
+        summ = _summarize_sweep_cl_abscissas(sw_cur)
+        rmse_d, max_d, int_d, max_u_d, tc_d = _voltage_discrepancy_detailed_mv(r_off_cur, m_warm_on)
+        sampling_rows.append(
+            {
+                "audit_section": "warm_start_density_sweep",
+                "label": d_lbl,
+                "n_proj_grid": 101,
+                **summ,
+                "status_offline": r_off_cur.termination.status,
+                "t_offline_s": round(float(r_off_cur.termination.time_s), 5),
+                "dt_online_minus_offline_s": round(
+                    float(m_warm_on.termination.time_s - r_off_cur.termination.time_s), 5
+                ),
+                "t_common_s": round(tc_d, 5),
+                "voltage_rmse_mv": round(rmse_d, 4),
+                "integral_rmse_mv": round(int_d, 4),
+                "max_dv_sampled_mv": round(max_d, 4),
+                "max_dv_union_mv": round(max_u_d, 4),
+            }
+        )
+
+    # Controlled Gibbs-Thomson temperature replay across all evaluations of thermal_m8c_z6
+    coupler_gt = OnlineMacroMicroCoupler(
+        MacroModel(preset, overrides=warm_ov, protocol=warm_proto),
+        net_z6,
+        coupling_config=online_cfg,
+        solver_options=opts,
+    )
+    orig_assign = coupler_gt._assign_slice_saturations
+    gt_stats = {"n_evals": 0, "max_ice_diff": 0.0, "max_liq_diff": 0.0}
+
+    def _audited_assign(t_slice, s_l_slice, s_i_slice):
+        s_l_253, s_i_253 = orig_assign(np.full_like(t_slice, 253.15), s_l_slice, s_i_slice)
+        s_l_act, s_i_act = orig_assign(t_slice, s_l_slice, s_i_slice)
+        gt_stats["n_evals"] += 1
+        gt_stats["max_liq_diff"] = max(
+            gt_stats["max_liq_diff"], float(np.max(np.abs(s_l_act - s_l_253)))
+        )
+        gt_stats["max_ice_diff"] = max(
+            gt_stats["max_ice_diff"], float(np.max(np.abs(s_i_act - s_i_253)))
+        )
+        return s_l_act, s_i_act
+
+    coupler_gt._assign_slice_saturations = _audited_assign  # type: ignore[method-assign]
+    res_gt_replay = coupler_gt.run(t_end_s=95.0)
+    sampling_rows.append(
+        {
+            "audit_section": "warm_start_gt_temp_replay",
+            "label": "thermal_m8c_z6_vs_253.15K",
+            "n_evals": gt_stats["n_evals"],
+            "max_abs_pore_ice_diff": gt_stats["max_ice_diff"],
+            "max_abs_pore_liq_diff": gt_stats["max_liq_diff"],
+            "max_gt_unfrozen": float(res_gt_replay.max_gt_unfrozen_fraction),
+        }
+    )
+
+    # Fig. 6c 1% crossing comparison: counterfactual online-ice, resampled offline, native offline nodes
+    res_warm_off = results["thermal_m8c_z6"]["res_off"]
+    t_off_native = np.asarray(res_warm_off.times_s, dtype=float)
+    s_tot_off_native = (
+        res_warm_off.fields["s_i_all"][:, ccl_warm[-1]]
+        + res_warm_off.fields["s_l_all"][:, ccl_warm[-1]]
+    )
+    lookup_z6 = bundle_z6.tabulated["gas.effective_diffusivity_factor"]
+    d_off_native = np.asarray(
+        [float(lookup_z6(float(np.clip(v, 0.0, 1.0)))) for v in s_tot_off_native], dtype=float
+    )
+    t_cross_native = lookup_cutoff_time_s(t_off_native, d_off_native)
+    sa_warm = slice_audit["thermal_m8c_z6"]
+    t_cross_resampled = lookup_cutoff_time_s(sa_warm["time_s"], sa_warm["d_offline_actual_iface"])
+    t_cross_counterfactual = lookup_cutoff_time_s(sa_warm["time_s"], sa_warm["d_offline_iface"])
+    valid_resamp = sa_warm["d_offline_actual_iface"][np.isfinite(sa_warm["d_offline_actual_iface"])]
+    sampling_rows.append(
+        {
+            "audit_section": "warm_start_fig6c_crossing",
+            "label": "thermal_m8c_z6_1pct_crossings",
+            "t_cross_counterfactual_s": round(t_cross_counterfactual, 5),
+            "t_cross_resampled_online_grid_s": round(t_cross_resampled, 5),
+            "t_cross_native_offline_nodes_s": round(t_cross_native, 5),
+            "min_d_resampled_online_grid": f"{float(np.min(valid_resamp)):.6e}",
+            "min_d_native_offline_nodes": f"{float(np.min(d_off_native)):.6e}",
+            "t_offline_s": round(float(res_warm_off.termination.time_s), 5),
+        }
+    )
+
+    sampling_fieldnames: list[str] = []
+    for row in sampling_rows:
+        for k in row:
+            if k not in sampling_fieldnames:
+                sampling_fieldnames.append(k)
+    sampling_csv = out_png.with_name(f"{out_png.stem}_sampling_audit.csv")
+    with sampling_csv.open("w", newline="", encoding="utf-8") as f:
+        sw = csv.DictWriter(f, fieldnames=sampling_fieldnames)
+        sw.writeheader()
+        for row in sampling_rows:
+            sw.writerow({k: row.get(k, "") for k in sampling_fieldnames})
 
     write_metrics_csv(out_csv, csv_rows)
 
