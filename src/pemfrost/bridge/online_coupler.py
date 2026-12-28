@@ -1852,7 +1852,9 @@ class OnlineMacroMicroCoupler:
             if triggered:
                 if cfg.coupling_mode == "picard_tight":
                     assert picard_sub is not None
-                    coupled_candidates: list[tuple[float, EventSpec, _PicardSubstepResult]] = []
+                    coupled_candidates: list[
+                        tuple[float, EventSpec, _PicardSubstepResult, int]
+                    ] = []
                     failed_events: list[tuple[EventSpec, Exception]] = []
                     for ev in triggered:
                         evals_before = self._run_eval_count
@@ -1868,7 +1870,9 @@ class OnlineMacroMicroCoupler:
                                 picard_sub,
                             )
                             n_picard_total += ref_iters
-                            coupled_candidates.append((t_cand, ev, sub_cand))
+                            coupled_candidates.append(
+                                (t_cand, ev, sub_cand, self._run_eval_count - evals_before)
+                            )
                         except (
                             RuntimeError,
                             ValueError,
@@ -1900,7 +1904,9 @@ class OnlineMacroMicroCoupler:
                         )
                         break
 
-                    t_ev, best_ev, best_sub = min(coupled_candidates, key=lambda item: item[0])
+                    t_ev, best_ev, best_sub, best_evals = min(
+                        coupled_candidates, key=lambda item: item[0]
+                    )
                     try:
                         for ev in self.model.events:
                             if ev.terminal:
@@ -1911,6 +1917,7 @@ class OnlineMacroMicroCoupler:
                                 )
                     except SolverConvergenceError as exc:
                         n_failed_refinements += 1
+                        n_failed_refinement_updates += best_evals
                         if step_dt > self.solver_options.dt_min_s * 1.01:
                             dt = max(step_dt * 0.5, self.solver_options.dt_min_s)
                             n_picard_backoffs += 1
