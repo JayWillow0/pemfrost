@@ -1239,7 +1239,7 @@ def main() -> None:
         linestyle="--",
         lw=1.15,
         alpha=0.85,
-        label="MEM-side CL — offline local",
+        label="MEM-side CL — Mode A lookup (online $s_i$)",
     )
     ax_c.plot(
         t_c,
