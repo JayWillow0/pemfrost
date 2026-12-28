@@ -1227,7 +1227,7 @@ def test_initial_state_nonfinite_event_not_masked_by_earlier_cutoff() -> None:
             out.append(coupler.run(t_end_s=0.5).macro_result)
         return out
 
-    # 1. Nine combinations: 3 paths x {nan, +inf, -inf} in both first and last positions
+    # 1. Eighteen runs: 3 paths x {nan, +inf, -inf} x {first, last} registration order
     for bad_val in (float("nan"), float("inf"), float("-inf")):
         for place_first in (True, False):
             calls = {"n": 0}
@@ -1289,6 +1289,49 @@ def test_initial_state_nonfinite_event_not_masked_by_earlier_cutoff() -> None:
         assert abs(res.budget.water_rel_residual) == 0.0
         assert abs(res.budget.energy_rel_residual) == 0.0
         audit_conservation(res, water_tol=1e-12, energy_tol=1e-12, charge_tol=1e-12)
+
+    # 4. Immediate exit on first non-finite value without invoking subsequent terminal callbacks
+    call_log: list[str] = []
+
+    def _c1(_d: dict[str, Any]) -> float:
+        call_log.append("e1")
+        return -0.1
+
+    def _c2(_d: dict[str, Any]) -> float:
+        call_log.append("e2")
+        return float("nan")
+
+    def _c3(_d: dict[str, Any]) -> float:
+        call_log.append("e3")
+        return -0.2
+
+    tri = [
+        EventSpec(
+            name="e1",
+            description="Finite violated",
+            indicator=_c1,
+            classification="physical",
+            terminal=True,
+        ),
+        EventSpec(
+            name="e2",
+            description="First non-finite",
+            indicator=_c2,
+            classification="domain_guard",
+            terminal=True,
+        ),
+        EventSpec(
+            name="e3",
+            description="Trailing callback",
+            indicator=_c3,
+            classification="physical",
+            terminal=True,
+        ),
+    ]
+    for res in _run_all_paths(tri, proto_viol):
+        assert res.termination.status == "numerical_failure"
+        assert res.termination.time_s == 0.0
+    assert call_log == ["e1", "e2", "e1", "e2", "e1", "e2"]
 
 
 def test_partial_and_total_probe_failure_preserves_valid_samples_and_scope() -> None:
@@ -1568,3 +1611,246 @@ def test_piecewise_profile_strict_threshold_crossing_margin() -> None:
                 solver_options=opts,
             )
             assert res_on.macro_result.termination.status == expected_status
+
+
+def test_refined_terminal_endpoint_checks_all_other_terminal_guards() -> None:
+    """Refined event endpoints must check finiteness of all terminal guards before committing."""
+    from pemfrost.macro import PiecewiseProfile, SolverOptions
+    from pemfrost.macro.events import EventSpec, default_events
+
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, mpl_thickness_m=30.0e-6, seed=42)
+
+    def _run_three_paths(
+        events: list[EventSpec],
+        *,
+        preset: str = "standard",
+        overrides: dict[str, Any] | None = None,
+        protocol: Any = None,
+        dt_min_s: float = 0.5,
+        t_end_s: float = 0.5,
+    ) -> list[Any]:
+        opts = SolverOptions(dt_initial_s=0.5, dt_max_s=0.5, dt_min_s=dt_min_s)
+        m_macro = MacroModel(preset, overrides=overrides, protocol=protocol, events=events)
+        out = [MacroSolver(m_macro, options=opts).solve(t_end_s=t_end_s)]
+        for mode in ("picard_tight", "explicit_event"):
+            m_on = MacroModel(preset, overrides=overrides, protocol=protocol, events=events)
+            coupler = OnlineMacroMicroCoupler(
+                m_on,
+                net,
+                coupling_config=OnlineCouplingConfig(
+                    coupling_mode=mode,
+                    dt_step_s=0.5,
+                    solve_reactive_o2_diagnostic=False,
+                ),
+                solver_options=opts,
+            )
+            out.append(coupler.run(t_end_s=t_end_s).macro_result)
+        return out
+
+    # 1. Time-window guard returning NaN/+inf/-inf strictly near t=0.317 s across 36 runs
+    ev_phys = EventSpec(
+        name="phys_317",
+        description="Physical crossing at t=0.317 s",
+        indicator=lambda d: 0.317 - float(d["time_s"]),
+        classification="physical",
+        terminal=True,
+    )
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        for place_first in (True, False):
+            for dt_min in (0.5, 0.125):
+                seen_times: list[float] = []
+
+                def _window_guard(
+                    d: dict[str, Any],
+                    _v: float = bad_val,
+                    _seen: list[float] = seen_times,
+                ) -> float:
+                    t = float(d["time_s"])
+                    _seen.append(t)
+                    return _v if abs(t - 0.317) < 0.003 else 1.0
+
+                guard = EventSpec(
+                    name="endpoint_guard",
+                    description="Terminal guard non-finite near refined endpoint",
+                    indicator=_window_guard,
+                    classification="domain_guard",
+                    terminal=True,
+                )
+                ev_list = [guard, ev_phys] if place_first else [ev_phys, guard]
+                for res in _run_three_paths(ev_list, dt_min_s=dt_min):
+                    assert res.termination.status == "numerical_failure"
+                    assert res.termination.classification == "numerical"
+                    assert res.termination.event_name is None
+                    assert float(res.times_s[-1]) == pytest.approx(
+                        res.termination.time_s, abs=1e-12
+                    )
+                    assert float(res.times_s[-1]) < 0.317
+                    audit_conservation(res, water_tol=1e-9, energy_tol=1e-9, charge_tol=1e-9)
+                assert any(abs(t - 0.317) < 0.003 for t in seen_times)
+
+    # Controls: constant +1 guard and non-terminal NaN guard still terminate physically at ~0.317 s
+    for ctrl_guard in (
+        EventSpec(
+            name="pos_guard",
+            description="Always positive guard",
+            indicator=lambda _d: 1.0,
+            classification="domain_guard",
+            terminal=True,
+        ),
+        EventSpec(
+            name="nonterm_window_nan",
+            description="Non-terminal NaN near endpoint",
+            indicator=lambda d: float("nan") if abs(float(d["time_s"]) - 0.317) < 0.003 else 1.0,
+            classification="domain_guard",
+            terminal=False,
+        ),
+    ):
+        for res in _run_three_paths([ev_phys, ctrl_guard], dt_min_s=0.5):
+            assert res.termination.status == "event:phys_317"
+            assert res.termination.time_s == pytest.approx(0.317, abs=5e-4)
+
+    # 2. Voltage-window guard on V-shaped 0.50 -> 0.28 -> 0.50 V dip (all 3 paths)
+    proto_dip = PiecewiseProfile(
+        times_s=(0.0, 0.25, 0.50), values=(0.50, 0.28, 0.50), mode="voltage"
+    )
+    v_guard = EventSpec(
+        name="volt_window_guard",
+        description="Non-finite near 0.30 V cutoff",
+        indicator=lambda d: float("nan") if abs(float(d["voltage_v"]) - 0.30) < 0.001 else 1.0,
+        classification="domain_guard",
+        terminal=True,
+    )
+    for res in _run_three_paths(
+        [*default_events(), v_guard],
+        preset="tajiri2007_minus20c_calibrated",
+        overrides={"macro.lambda_init": 2.9},
+        protocol=proto_dip,
+        dt_min_s=0.25,
+    ):
+        assert res.termination.status == "numerical_failure"
+        assert float(res.times_s[-1]) == pytest.approx(res.termination.time_s, abs=1e-12)
+        audit_conservation(res, water_tol=1e-9, energy_tol=1e-9, charge_tol=1e-9)
+
+    # 3. Backoff-and-recover control: for root 0.31705 s, coarse dt=0.5 upper bracket is
+    #    0.31713867 s (inside bad band [0.317130, 0.317150]), whereas halved dt=0.25 lands at
+    #    0.31707764 s (cleanly outside) and recovers to physical termination.
+    ev_phys_rec = EventSpec(
+        name="phys_31705",
+        description="Physical crossing at t=0.31705 s",
+        indicator=lambda d: 0.31705 - float(d["time_s"]),
+        classification="physical",
+        terminal=True,
+    )
+    narrow_guard = EventSpec(
+        name="narrow_coarse_bracket_guard",
+        description="Non-finite only on the coarse dt=0.5 refined upper bracket",
+        indicator=lambda d: float("nan") if 0.317130 <= float(d["time_s"]) <= 0.317150 else 1.0,
+        classification="domain_guard",
+        terminal=True,
+    )
+    for res in _run_three_paths([ev_phys_rec, narrow_guard], dt_min_s=0.125):
+        assert res.termination.status == "event:phys_31705"
+        assert res.termination.time_s == pytest.approx(0.31705, abs=5e-4)
+        assert not (0.317130 <= res.termination.time_s <= 0.317150)
+        audit_conservation(res, water_tol=1e-9, energy_tol=1e-9, charge_tol=1e-9)
+
+
+def test_metadata_without_tables_scope_and_callable_protocol_manifest_determinism() -> None:
+    """Metadata-annotated table-free callables omit 'tables'; CallableProtocol & config_hash are deterministic."""
+    from pemfrost.macro import CallableProtocol, SolverOptions
+
+    # 1. Metadata-annotated custom callables without Tabulated1D must NOT claim 'tables' in scope
+    def _custom_gas_ok(eps, sl, si, r_p=None, params=None):
+        return 0.08 + 0.0 * si
+
+    _custom_gas_ok._pemfrost_closure_metadata = {"source": "user_custom", "version": 1}  # type: ignore[attr-defined]
+
+    def _custom_gas_partial(eps, sl, si, r_p=None, params=None):
+        if isinstance(si, (int, float)) and si >= 0.9:
+            raise ValueError("probe outside custom domain")
+        return 0.08 + 0.0 * si
+
+    _custom_gas_partial._pemfrost_closure_metadata = {"source": "user_custom", "version": 1}  # type: ignore[attr-defined]
+
+    res_meta_ok = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.2,
+        cathode_cl_mpl_closures={"gas.effective_diffusivity_factor": _custom_gas_ok},
+    )
+    res_meta_part = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.2,
+        cathode_cl_mpl_closures={"gas.effective_diffusivity_factor": _custom_gas_partial},
+    )
+    e_ok = res_meta_ok.manifest.closures["cathode_cl_mpl_closures"][
+        "gas.effective_diffusivity_factor"
+    ]
+    e_part = res_meta_part.manifest.closures["cathode_cl_mpl_closures"][
+        "gas.effective_diffusivity_factor"
+    ]
+    assert e_ok["tables"] == []
+    assert e_ok["fingerprint_scope"] == "metadata+probes"
+    assert e_part["tables"] == []
+    assert e_part["fingerprint_scope"] == "metadata+probe_partial"
+
+    # 2. Equivalent CallableProtocol factories produce deterministic manifest protocol & config_hash
+    def _make_proto():
+        return CallableProtocol(fn=lambda t, _s: 1000.0 + 0.0 * t, mode="current")
+
+    opts = SolverOptions(dt_initial_s=0.1, dt_max_s=0.1)
+    r_p1 = solve_macro("standard", t_end_s=0.1, protocol=_make_proto(), solver_options=opts)
+    r_p2 = solve_macro("standard", t_end_s=0.1, protocol=_make_proto(), solver_options=opts)
+    assert "0x" not in r_p1.manifest.closures["protocol"]
+    assert r_p1.manifest.closures["protocol"] == r_p2.manifest.closures["protocol"]
+    assert r_p1.manifest.config_hash == r_p2.manifest.config_hash
+
+    # Explicit label overrides qualname deterministically and changes config_hash
+    p_lbl = CallableProtocol(
+        fn=lambda t, _s: 1000.0 + 0.0 * t, mode="current", label="custom_const_1k"
+    )
+    r_lbl = solve_macro("standard", t_end_s=0.1, protocol=p_lbl, solver_options=opts)
+    assert r_lbl.manifest.closures["protocol"] == (
+        "CallableProtocol(label='custom_const_1k', mode='current')"
+    )
+    assert r_lbl.manifest.config_hash != r_p1.manifest.config_hash
+
+    # 3. Different ConstantCurrent protocols and different coupling modes yield distinct config_hash
+    r_i1 = solve_macro(
+        "standard", t_end_s=0.1, protocol=ConstantCurrent(1000.0), solver_options=opts
+    )
+    r_i2 = solve_macro(
+        "standard", t_end_s=0.1, protocol=ConstantCurrent(2000.0), solver_options=opts
+    )
+    assert r_i1.manifest.config_hash != r_i2.manifest.config_hash
+
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, mpl_thickness_m=30.0e-6, seed=42)
+    r_exp = run_online_coupled_cold_start(
+        "standard",
+        net,
+        t_end_s=0.1,
+        protocol=ConstantCurrent(1000.0),
+        coupling_config=OnlineCouplingConfig(
+            coupling_mode="explicit_event", dt_step_s=0.1, solve_reactive_o2_diagnostic=False
+        ),
+        solver_options=opts,
+    )
+    r_pic = run_online_coupled_cold_start(
+        "standard",
+        net,
+        t_end_s=0.1,
+        protocol=ConstantCurrent(1000.0),
+        coupling_config=OnlineCouplingConfig(
+            coupling_mode="picard_tight", dt_step_s=0.1, solve_reactive_o2_diagnostic=False
+        ),
+        solver_options=opts,
+    )
+    assert (
+        len(
+            {
+                r_i1.manifest.config_hash,
+                r_exp.macro_result.manifest.config_hash,
+                r_pic.macro_result.manifest.config_hash,
+            }
+        )
+        == 3
+    )
