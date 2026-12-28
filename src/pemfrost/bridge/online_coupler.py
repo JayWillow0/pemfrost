@@ -1901,6 +1901,30 @@ class OnlineMacroMicroCoupler:
                         break
 
                     t_ev, best_ev, best_sub = min(coupled_candidates, key=lambda item: item[0])
+                    try:
+                        for ev in self.model.events:
+                            if ev.terminal:
+                                _eval_event_indicator(
+                                    ev,
+                                    best_sub.diag_end,
+                                    context=f"at refined terminal state t={t_ev:.6f} s",
+                                )
+                    except SolverConvergenceError as exc:
+                        n_failed_refinements += 1
+                        if step_dt > self.solver_options.dt_min_s * 1.01:
+                            dt = max(step_dt * 0.5, self.solver_options.dt_min_s)
+                            n_picard_backoffs += 1
+                            n_step_backoffs += 1
+                            continue
+                        termination = TerminationInfo(
+                            status="numerical_failure",
+                            classification="numerical",
+                            event_name=None,
+                            time_s=t_curr,
+                            message=str(exc),
+                        )
+                        break
+
                     t_curr = t_ev
                     x_curr = best_sub.x_end
                     z_curr = best_sub.z_end
@@ -1976,6 +2000,29 @@ class OnlineMacroMicroCoupler:
 
                 _, best_ev, best_bundle = min(explicit_candidates, key=lambda item: item[0])
                 t_ev, x_ev, z_ev, q_ev, diag_ev = best_bundle
+                try:
+                    for ev in self.model.events:
+                        if ev.terminal:
+                            _eval_event_indicator(
+                                ev,
+                                diag_ev,
+                                context=f"at refined terminal state t={t_ev:.6f} s",
+                            )
+                except SolverConvergenceError as exc:
+                    n_failed_refinements += 1
+                    if step_dt > self.solver_options.dt_min_s * 1.01:
+                        dt = max(step_dt * 0.5, self.solver_options.dt_min_s)
+                        n_step_backoffs += 1
+                        continue
+                    termination = TerminationInfo(
+                        status="numerical_failure",
+                        classification="numerical",
+                        event_name=None,
+                        time_s=t_curr,
+                        message=str(exc),
+                    )
+                    break
+
                 t_curr = t_ev
                 x_curr = x_ev
                 z_curr = z_ev

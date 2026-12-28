@@ -139,24 +139,24 @@ def _fingerprint_cathode_closures(
         if probe_records:
             h.update(json.dumps(probe_records, separators=(",", ":")).encode("utf-8"))
 
+        scope_parts: list[str] = []
         if explicit_meta is not None:
-            if probe_total == 0:
-                scope = "metadata+tables"
-            elif probe_succeeded == probe_total:
-                scope = "metadata+tables+probes"
+            scope_parts.append("metadata")
+        if tab_names:
+            scope_parts.append("tables")
+        if probe_total > 0:
+            if probe_succeeded == probe_total:
+                scope_parts.append("probes" if scope_parts else "probe_only")
             elif probe_succeeded > 0:
-                scope = "metadata+tables+probe_partial"
+                scope_parts.append("probe_partial")
             else:
-                scope = "metadata+tables+probe_failed"
+                scope_parts.append("probe_failed")
+        if not scope_parts:
+            scope = "unprobed"
+        elif scope_parts == ["tables"]:
+            scope = "tables_only"
         else:
-            if probe_total == 0:
-                scope = "tables_only" if tab_names else "unprobed"
-            elif probe_succeeded == probe_total:
-                scope = "probe_only"
-            elif probe_succeeded > 0:
-                scope = "probe_partial"
-            else:
-                scope = "probe_failed"
+            scope = "+".join(scope_parts)
 
         entry: dict[str, Any] = {
             "callable": qualname,
@@ -862,6 +862,33 @@ class MacroSolver:
 
                 _, best_ev, best_bundle = min(refined_candidates, key=lambda item: item[0])
                 t_ev, x_ev, z_ev, q_ev, diag_ev = best_bundle
+                try:
+                    for ev in self.model.events:
+                        if ev.terminal:
+                            _eval_event_indicator(
+                                ev,
+                                diag_ev,
+                                context=f"at refined terminal state t={t_ev:.6f} s",
+                            )
+                except SolverConvergenceError as exc:
+                    if step_dt > self.options.dt_min_s * 1.01:
+                        dt = max(step_dt * 0.5, self.options.dt_min_s)
+                        n_substep_backoffs += 1
+                        continue
+                    if t_curr > times[-1] + 1e-12:
+                        times.append(t_curr)
+                        x_hist.append(x_curr.copy())
+                        z_hist.append(z_curr.copy())
+                        diag_hist.append(last_diag)
+                    termination = TerminationInfo(
+                        status="numerical_failure",
+                        classification="numerical",
+                        event_name=None,
+                        time_s=t_curr,
+                        message=str(exc),
+                    )
+                    break
+
                 t_curr = t_ev
                 x_curr = x_ev
                 z_curr = z_ev
@@ -1006,23 +1033,31 @@ class MacroSolver:
         }
         if extra_closures:
             closures.update(extra_closures)
+        resolved_model_protocol = (
+            model_protocol_override
+            if model_protocol_override is not None
+            else self.model.preset.model_protocol
+        )
+        config_payload: dict[str, Any] = {
+            "model_protocol": resolved_model_protocol,
+            "params_config_hash": self.model.params.config_hash(),
+            "protocol": self.model.protocol.description(),
+            "stack_geometry_hash": stack_hash,
+            "cathode_cl_mpl_closures": cathode_closure_meta,
+        }
+        if extra_closures:
+            for cfg_key in ("online_coupling", "micro_geometry_hash", "micro_seed"):
+                if cfg_key in extra_closures:
+                    config_payload[cfg_key] = extra_closures[cfg_key]
         manifest_config_hash = hashlib.sha256(
             json.dumps(
-                {
-                    "params_config_hash": self.model.params.config_hash(),
-                    "stack_geometry_hash": stack_hash,
-                    "cathode_cl_mpl_closures": cathode_closure_meta,
-                },
+                config_payload,
                 sort_keys=True,
                 separators=(",", ":"),
             ).encode("utf-8")
         ).hexdigest()
         manifest = RunManifest.create(
-            model_protocol=(
-                model_protocol_override
-                if model_protocol_override is not None
-                else self.model.preset.model_protocol
-            ),
+            model_protocol=resolved_model_protocol,
             resolved_parameters=self.model.params.to_manifest_dict(),
             closures=closures,
             solver_options=self.options.to_dict(),

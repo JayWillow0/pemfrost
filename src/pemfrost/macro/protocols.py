@@ -108,7 +108,15 @@ class CallableProtocol(OperatingProtocol):
 
     fn: Callable[[Any, dict[str, Any] | None], Any]
     mode: ProtocolMode = "current"
+    label: str | None = None
 
     def evaluate(self, time_s: Any, state: dict[str, Any] | None = None) -> Any:
         """Invoke the user-supplied callable protocol at ``time_s`` [s]."""
         return self.fn(time_s, state)
+
+    def description(self) -> str:
+        """Return a deterministic description without Python object memory addresses."""
+        if self.label is not None:
+            return f"CallableProtocol(label={self.label!r}, mode={self.mode!r})"
+        fn_name = getattr(self.fn, "__qualname__", type(self.fn).__name__)
+        return f"CallableProtocol(fn={fn_name!r}, mode={self.mode!r})"
