@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-28
+
+### Fixed
+
+- **Refined terminal-endpoint event guard validation (`pemfrost.macro.solver`, `pemfrost.bridge.online_coupler`)**:
+  - Verified finiteness of all terminal event indicators on the selected
+    refined terminal state before committing history, budgets, or physical
+    termination across `MacroSolver`, `picard_tight`, and `explicit_event`;
+    non-finite endpoint guards now back off `dt` or terminate cleanly with
+    `numerical_failure` while preserving the last valid left state and budget.
+- **Component-accurate closure fingerprint scope (`pemfrost.macro.solver`)**:
+  - Assembled `fingerprint_scope` strictly from present components (`metadata`,
+    `tables` only when embedded tables exist, and scalar probe status).
+- **Deterministic callable protocol description and input-complete `config_hash` (`pemfrost.macro.protocols`, `pemfrost.macro.solver`)**:
+  - Overrode `CallableProtocol.description()` to use an optional `label` or
+    callable `__qualname__` instead of object memory addresses.
+  - Folded `model_protocol`, `protocol`, and online coupling input configuration
+    (`online_coupling`, `micro_geometry_hash`, `micro_seed`, excluding runtime
+    counters) into `RunManifest.config_hash`.
+
 ## [0.2.3] - 2026-12-28
 
 ### Fixed

@@ -2,7 +2,7 @@ cff-version: 1.2.0
 title: "pemfrost: Open-source Python framework for PEM fuel cell cold-start modeling"
 message: "If you use this software in your research, please cite it using the metadata in this file."
 type: software
-version: "0.2.3"
+version: "0.2.4"
 license: MIT
 authors:
   - family-names: Yang
