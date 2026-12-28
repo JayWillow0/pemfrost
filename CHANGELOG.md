@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-28
+
+### Fixed
+
+- **Picard failed-refinement micro-call attribution (`pemfrost.bridge.online_coupler`)**:
+  - Recorded each refined Picard candidate's microscale feedback evaluation
+    count and added the winning candidate's count to
+    `n_failed_refinement_updates` whenever post-refinement terminal-endpoint
+    guard validation rejects that candidate (while keeping explicit-mode
+    `n_failed_refinement_updates == 0` and avoiding double-counting with
+    in-refinement exceptions).
+
+### Documentation
+
+- Updated `README.md` version strings to `v0.2.5` and clarified that
+  `RunManifest.config_hash` hashes the listed deterministic configuration
+  fields (custom `CallableProtocol` closures capturing different parameters
+  should provide a parameterized `label` to distinguish runs).
+
 ## [0.2.4] - 2026-12-28
 
 ### Fixed
@@ -20,7 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Component-accurate closure fingerprint scope (`pemfrost.macro.solver`)**:
   - Assembled `fingerprint_scope` strictly from present components (`metadata`,
     `tables` only when embedded tables exist, and scalar probe status).
-- **Deterministic callable protocol description and input-complete `config_hash` (`pemfrost.macro.protocols`, `pemfrost.macro.solver`)**:
+- **Deterministic callable protocol description and scoped `config_hash` (`pemfrost.macro.protocols`, `pemfrost.macro.solver`)**:
   - Overrode `CallableProtocol.description()` to use an optional `label` or
     callable `__qualname__` instead of object memory addresses.
   - Folded `model_protocol`, `protocol`, and online coupling input configuration

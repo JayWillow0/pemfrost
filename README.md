@@ -24,7 +24,7 @@ inspectable, citable and replaceable:
 
 ![pemfrost architecture](docs/source/_static/pemfrost_architecture.jpeg)
 
-`pemfrost` is currently in alpha (`0.1.0.dev0`). Install it from source as
+`pemfrost` is currently at version `v0.2.5`. Install it from source as
 described below.
 
 ## Design principles
@@ -94,7 +94,7 @@ python3.11 -m venv .venv
 .venv/bin/python -c "import pemfrost; print(pemfrost.__version__)"
 ```
 
-The last command prints `0.1.0.dev0`. All commands in this README run from the
+The last command prints `0.2.5`. All commands in this README run from the
 clone root.
 
 | Extra | Installs | Needed for |
