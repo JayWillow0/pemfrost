@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pytest
 
@@ -1184,3 +1186,385 @@ def test_manifest_distinguishes_ecsa_liquid_weight_and_tags_custom_probe_scope()
         ]
         == "probe_only"
     )
+
+
+def test_initial_state_nonfinite_event_not_masked_by_earlier_cutoff() -> None:
+    """At t=0, a non-finite terminal event must trigger numerical_failure regardless of order."""
+    from pemfrost.macro import PiecewiseProfile, SolverOptions
+    from pemfrost.macro.events import EventSpec, default_events
+
+    proto_viol = PiecewiseProfile(times_s=(0.0, 0.5, 1.0), values=(3900.0, 500.0, 500.0))
+    opts = SolverOptions(dt_initial_s=0.5, dt_max_s=0.5)
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, mpl_thickness_m=30.0e-6, seed=42)
+    base_events = list(default_events())
+
+    def _run_all_paths(events: list[EventSpec], proto: PiecewiseProfile) -> list[Any]:
+        out = []
+        m_macro = MacroModel(
+            "tajiri2007_minus20c_calibrated",
+            overrides={"macro.lambda_init": 2.9},
+            protocol=proto,
+            events=events,
+        )
+        out.append(MacroSolver(m_macro, options=opts).solve(t_end_s=0.5))
+        for mode in ("picard_tight", "explicit_event"):
+            m_on = MacroModel(
+                "tajiri2007_minus20c_calibrated",
+                overrides={"macro.lambda_init": 2.9},
+                protocol=proto,
+                events=events,
+            )
+            coupler = OnlineMacroMicroCoupler(
+                m_on,
+                net,
+                coupling_config=OnlineCouplingConfig(
+                    coupling_mode=mode,
+                    dt_step_s=0.5,
+                    solve_reactive_o2_diagnostic=False,
+                ),
+                solver_options=opts,
+            )
+            out.append(coupler.run(t_end_s=0.5).macro_result)
+        return out
+
+    # 1. Nine combinations: 3 paths x {nan, +inf, -inf} in both first and last positions
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        for place_first in (True, False):
+            calls = {"n": 0}
+
+            def _bad_ind(_diag: dict[str, Any], _v: float = bad_val, _c: dict[str, int] = calls):
+                _c["n"] += 1
+                return _v
+
+            bad_ev = EventSpec(
+                name="bad_domain_guard",
+                description="Non-finite terminal domain guard",
+                indicator=_bad_ind,
+                classification="domain_guard",
+                terminal=True,
+            )
+            ev_list = [bad_ev, *base_events] if place_first else [*base_events, bad_ev]
+            for res in _run_all_paths(ev_list, proto_viol):
+                assert res.termination.status == "numerical_failure"
+                assert res.termination.classification == "numerical"
+                assert res.termination.event_name is None
+                assert res.termination.time_s == 0.0
+            assert calls["n"] >= 3
+
+    # 2. Two finite violated events follow registration order deterministically
+    ev_a = EventSpec(
+        name="finite_first",
+        description="First finite initial violation",
+        indicator=lambda _d: -0.2,
+        classification="physical",
+        terminal=True,
+    )
+    ev_b = EventSpec(
+        name="finite_second",
+        description="Second finite initial violation",
+        indicator=lambda _d: -0.1,
+        classification="physical",
+        terminal=True,
+    )
+    for res in _run_all_paths([ev_a, ev_b], proto_viol):
+        assert res.termination.status == "event:finite_first"
+        assert res.termination.time_s == 0.0
+    for res in _run_all_paths([ev_b, ev_a], proto_viol):
+        assert res.termination.status == "event:finite_second"
+        assert res.termination.time_s == 0.0
+
+    # 3. Non-terminal NaN event does not mask a valid t=0 cutoff or break zero-time conservation
+    nonterm_nan = EventSpec(
+        name="nonterm_nan",
+        description="Non-terminal diagnostic returning NaN",
+        indicator=lambda _d: float("nan"),
+        classification="domain_guard",
+        terminal=False,
+    )
+    for res in _run_all_paths([nonterm_nan, *base_events], proto_viol):
+        assert res.termination.status == "event:voltage_cutoff"
+        assert res.termination.time_s == 0.0
+        assert res.times_s.size == 1
+        assert res.budget is not None
+        assert abs(res.budget.water_rel_residual) == 0.0
+        assert abs(res.budget.energy_rel_residual) == 0.0
+        audit_conservation(res, water_tol=1e-12, energy_tol=1e-12, charge_tol=1e-12)
+
+
+def test_partial_and_total_probe_failure_preserves_valid_samples_and_scope() -> None:
+    """Partial probe failures must retain succeeded samples and report accurate scope and metadata."""
+    from pemfrost.bridge import homogenize_effective_properties, to_macro_closures
+    from pemfrost.micro import run_mode_a_sweep
+
+    # 1. Partial probe failure on ECSA closure (fails only at si >= 0.9)
+    def _make_partial_ecsa(scale: float):
+        def _ecsa(si, sl, params=None):
+            if isinstance(si, (int, float)) and si >= 0.9:
+                raise ValueError("scalar probe out of custom domain")
+            return scale * (1.0 - si)
+
+        return _ecsa
+
+    res_e1 = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures={"electrochem.ecsa_availability": _make_partial_ecsa(0.85)},
+    )
+    res_e1_rep = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures={"electrochem.ecsa_availability": _make_partial_ecsa(0.85)},
+    )
+    res_e2 = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures={"electrochem.ecsa_availability": _make_partial_ecsa(0.97)},
+    )
+    assert res_e1.manifest.config_hash == res_e1_rep.manifest.config_hash
+    assert res_e1.manifest.config_hash != res_e2.manifest.config_hash
+    ecsa_entry = res_e1.manifest.closures["cathode_cl_mpl_closures"][
+        "electrochem.ecsa_availability"
+    ]
+    assert ecsa_entry["fingerprint_scope"] == "probe_partial"
+    assert ecsa_entry["probe_succeeded"] == 6
+    assert ecsa_entry["probe_total"] == 7
+
+    # 2. Partial probe failure on gas diffusivity closure (fails only at si > 0.8)
+    def _make_partial_gas(offset: float):
+        def _gas(eps, sl, si, r_p=None, params=None):
+            if isinstance(si, (int, float)) and si > 0.8:
+                raise ValueError("scalar probe out of custom domain")
+            return offset + 0.001 * si
+
+        return _gas
+
+    res_g1 = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures={"gas.effective_diffusivity_factor": _make_partial_gas(0.04)},
+    )
+    res_g2 = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures={"gas.effective_diffusivity_factor": _make_partial_gas(0.12)},
+    )
+    assert res_g1.manifest.config_hash != res_g2.manifest.config_hash
+    gas_entry = res_g1.manifest.closures["cathode_cl_mpl_closures"][
+        "gas.effective_diffusivity_factor"
+    ]
+    assert gas_entry["fingerprint_scope"] == "probe_partial"
+    assert gas_entry["probe_succeeded"] == 7
+    assert gas_entry["probe_total"] == 8
+
+    # 3. All scalar probes failing must tag probe_failed with probe_succeeded == 0
+    def _all_fail_gas(eps, sl, si, r_p=None, params=None):
+        if isinstance(si, (int, float)):
+            raise ValueError("scalar probe unsupported")
+        return 0.08 + 0.0 * si
+
+    res_fail = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures={"gas.effective_diffusivity_factor": _all_fail_gas},
+    )
+    fail_entry = res_fail.manifest.closures["cathode_cl_mpl_closures"][
+        "gas.effective_diffusivity_factor"
+    ]
+    assert fail_entry["fingerprint_scope"] == "probe_failed"
+    assert fail_entry["probe_succeeded"] == 0
+    assert fail_entry["probe_total"] == 8
+
+    # 4. Non-finite probe result is tracked as probe_partial and distinguished
+    def _nonfinite_probe_gas(bad_scalar: float):
+        def _gas(eps, sl, si, r_p=None, params=None):
+            if isinstance(si, (int, float)) and si >= 0.9:
+                return bad_scalar
+            return 0.06 + 0.0 * si
+
+        return _gas
+
+    res_nf1 = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures={
+            "gas.effective_diffusivity_factor": _nonfinite_probe_gas(float("nan"))
+        },
+    )
+    res_nf2 = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures={
+            "gas.effective_diffusivity_factor": _nonfinite_probe_gas(float("inf"))
+        },
+    )
+    assert res_nf1.manifest.config_hash != res_nf2.manifest.config_hash
+    assert (
+        res_nf1.manifest.closures["cathode_cl_mpl_closures"]["gas.effective_diffusivity_factor"][
+            "fingerprint_scope"
+        ]
+        == "probe_partial"
+    )
+
+    # 5. Built-in to_macro_closures records include_capillary & capillary_exported explicitly
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, mpl_thickness_m=30.0e-6, seed=42)
+    sweep = run_mode_a_sweep(
+        net,
+        sat_levels=(0.0, 0.25, 0.60),
+        compute_in_plane=False,
+        save_snapshots=False,
+    )
+    table = homogenize_effective_properties(sweep, saturation_basis="cl", n_grid=21)
+    with pytest.warns(UserWarning, match="full_slab_effective"):
+        b_true = to_macro_closures(table, include_capillary=True)
+    b_false = to_macro_closures(table, include_capillary=False)
+    b_auto = to_macro_closures(table, include_capillary="auto")
+
+    for bundle, req_str, exported in (
+        (b_true, "True", True),
+        (b_false, "False", False),
+        (b_auto, "auto", False),
+    ):
+        meta = bundle.closures["gas.effective_diffusivity_factor"]._pemfrost_closure_metadata
+        assert meta["include_capillary"] == req_str
+        assert meta["capillary_exported"] is exported
+
+    from pemfrost.macro.solver import _fingerprint_cathode_closures
+    from pemfrost.presets import load_preset
+
+    fp_true = _fingerprint_cathode_closures(
+        b_true.closures, load_preset("tajiri2007_minus20c_calibrated").params
+    )
+    pc_entry = fp_true["capillary.pc_curve"]
+    assert pc_entry["fingerprint_scope"] == "metadata+tables"
+    assert pc_entry["metadata"]["include_capillary"] == "True"
+    assert pc_entry["metadata"]["capillary_exported"] is True
+
+    res_cap_true = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures={
+            k: b_true.closures[k]
+            for k in ("gas.effective_diffusivity_factor", "electrochem.ecsa_availability")
+        },
+    )
+    res_cap_false = solve_macro(
+        "tajiri2007_minus20c_calibrated",
+        t_end_s=0.5,
+        cathode_cl_mpl_closures=b_false.closures,
+    )
+    assert res_cap_true.manifest.config_hash != res_cap_false.manifest.config_hash
+    gas_meta_true = res_cap_true.manifest.closures["cathode_cl_mpl_closures"][
+        "gas.effective_diffusivity_factor"
+    ]["metadata"]
+    assert gas_meta_true["include_capillary"] == "True"
+    assert gas_meta_true["capillary_exported"] is True
+
+
+def test_explicit_and_picard_failed_refinements_counted_consistently() -> None:
+    """Both explicit_event and picard_tight must increment n_failed_refinements on refinement errors."""
+    from pemfrost.macro.events import EventSpec
+    from pemfrost.macro.solver import SolverOptions
+
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, mpl_thickness_m=30.0e-6, seed=42)
+
+    for mode in ("explicit_event", "picard_tight"):
+        for n_fail_events in (0, 1, 2):
+            for allow_backoff in (False, True):
+                events: list[EventSpec] = []
+                if n_fail_events == 0:
+                    events.append(
+                        EventSpec(
+                            name="clean_ev",
+                            description="Clean event at t=0.25 s",
+                            indicator=lambda d: 0.25 - float(d["time_s"]),
+                            classification="physical",
+                            terminal=True,
+                        )
+                    )
+                else:
+                    for idx in range(n_fail_events):
+                        events.append(
+                            EventSpec(
+                                name=f"fail_ev_{idx}",
+                                description="Event whose midpoint refinement fails",
+                                indicator=lambda d, _i=idx: (
+                                    0.30 + 0.01 * _i - float(d["time_s"])
+                                    if abs(float(d["time_s"]) - 0.5) < 1e-9
+                                    or float(d["time_s"]) == 0.0
+                                    else float("nan")
+                                ),
+                                classification="physical",
+                                terminal=True,
+                            )
+                        )
+                m = MacroModel("standard", events=events)
+                dt_min = 0.25 if allow_backoff else 0.5
+                coupler = OnlineMacroMicroCoupler(
+                    m,
+                    net,
+                    coupling_config=OnlineCouplingConfig(
+                        coupling_mode=mode,
+                        dt_step_s=0.5,
+                        solve_reactive_o2_diagnostic=False,
+                    ),
+                    solver_options=SolverOptions(dt_initial_s=0.5, dt_max_s=0.5, dt_min_s=dt_min),
+                )
+                res = coupler.run(t_end_s=0.5)
+                if n_fail_events == 0:
+                    assert res.macro_result.termination.status == "event:clean_ev"
+                    assert res.n_failed_refinements == 0
+                    assert res.macro_result.manifest.closures["n_failed_refinements"] == 0
+                else:
+                    if not allow_backoff:
+                        assert res.macro_result.termination.status == "numerical_failure"
+                        assert res.n_failed_refinements == n_fail_events
+                        assert (
+                            res.macro_result.manifest.closures["n_failed_refinements"]
+                            == n_fail_events
+                        )
+                    else:
+                        assert res.n_failed_refinements >= n_fail_events
+                        assert (
+                            res.macro_result.manifest.closures["n_failed_refinements"]
+                            == res.n_failed_refinements
+                        )
+                    if mode == "explicit_event":
+                        assert res.n_failed_refinement_updates == 0
+
+
+def test_piecewise_profile_strict_threshold_crossing_margin() -> None:
+    """Strict 1 uV crossings below and above 0.30 V must agree across all three solver paths."""
+    from pemfrost.macro import PiecewiseProfile, SolverOptions
+
+    opts = SolverOptions(dt_initial_s=0.5, dt_max_s=0.5)
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, mpl_thickness_m=30.0e-6, seed=42)
+    for dip_v, expect_cutoff in ((0.299999, True), (0.300001, False)):
+        proto = PiecewiseProfile(
+            times_s=(0.0, 0.25, 0.50),
+            values=(0.50, dip_v, 0.50),
+            mode="voltage",
+        )
+        res_m = solve_macro(
+            "tajiri2007_minus20c_calibrated",
+            t_end_s=0.5,
+            overrides={"macro.lambda_init": 2.9},
+            protocol=proto,
+            solver_options=opts,
+        )
+        expected_status = "event:voltage_cutoff" if expect_cutoff else "completed"
+        assert res_m.termination.status == expected_status
+        for mode in ("picard_tight", "explicit_event"):
+            res_on = run_online_coupled_cold_start(
+                "tajiri2007_minus20c_calibrated",
+                net,
+                t_end_s=0.5,
+                overrides={"macro.lambda_init": 2.9},
+                protocol=proto,
+                coupling_config=OnlineCouplingConfig(
+                    coupling_mode=mode,
+                    dt_step_s=0.5,
+                    solve_reactive_o2_diagnostic=False,
+                ),
+                solver_options=opts,
+            )
+            assert res_on.macro_result.termination.status == expected_status
