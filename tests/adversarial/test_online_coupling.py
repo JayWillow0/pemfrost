@@ -1854,3 +1854,118 @@ def test_metadata_without_tables_scope_and_callable_protocol_manifest_determinis
         )
         == 3
     )
+
+    # 4. Same-factory unannotated closures capturing different currents share config_hash,
+    #    whereas parameterized labels distinguish them and yield identical full JSON on repeat
+    def _make_captured(j_val: float, label: str | None = None) -> CallableProtocol:
+        return CallableProtocol(fn=lambda t, _s: j_val + 0.0 * t, mode="current", label=label)
+
+    r_cap_a = solve_macro(
+        "standard", t_end_s=0.1, protocol=_make_captured(1000.0), solver_options=opts
+    )
+    r_cap_b = solve_macro(
+        "standard", t_end_s=0.1, protocol=_make_captured(1500.0), solver_options=opts
+    )
+    assert r_cap_a.manifest.config_hash == r_cap_b.manifest.config_hash
+    assert (
+        r_cap_a.manifest.output_hashes["voltage_v"] != r_cap_b.manifest.output_hashes["voltage_v"]
+    )
+
+    r_lbl_a1 = solve_macro(
+        "standard", t_end_s=0.1, protocol=_make_captured(1000.0, "j=1000"), solver_options=opts
+    )
+    r_lbl_a2 = solve_macro(
+        "standard", t_end_s=0.1, protocol=_make_captured(1000.0, "j=1000"), solver_options=opts
+    )
+    r_lbl_b = solve_macro(
+        "standard", t_end_s=0.1, protocol=_make_captured(1500.0, "j=1500"), solver_options=opts
+    )
+    assert r_lbl_a1.manifest.config_hash != r_lbl_b.manifest.config_hash
+    assert r_lbl_a1.manifest.to_json() == r_lbl_a2.manifest.to_json()
+
+
+def test_endpoint_rejected_picard_refinement_attributes_micro_updates() -> None:
+    """Endpoint-rejected Picard candidates must attribute their micro evaluations to n_failed_refinement_updates."""
+    from pemfrost.macro import SolverOptions
+    from pemfrost.macro.events import EventSpec
+
+    net = build_cl_mpl_composite(n_pores_cl=150, n_pores_mpl=200, mpl_thickness_m=30.0e-6, seed=42)
+    ev_early = EventSpec(
+        name="early_31705",
+        description="Early root at t=0.31705 s",
+        indicator=lambda d: 0.31705 - float(d["time_s"]),
+        classification="physical",
+        terminal=True,
+    )
+    ev_late = EventSpec(
+        name="late_411",
+        description="Later root at t=0.411 s",
+        indicator=lambda d: 0.411 - float(d["time_s"]),
+        classification="physical",
+        terminal=True,
+    )
+    wide_guard = EventSpec(
+        name="wide_guard",
+        description="Non-finite near 0.31705 s",
+        indicator=lambda d: float("nan") if abs(float(d["time_s"]) - 0.31705) < 0.003 else 1.0,
+        classification="domain_guard",
+        terminal=True,
+    )
+    narrow_guard = EventSpec(
+        name="narrow_guard",
+        description="Non-finite only on coarse dt=0.5 upper bracket",
+        indicator=lambda d: float("nan") if 0.317130 <= float(d["time_s"]) <= 0.317150 else 1.0,
+        classification="domain_guard",
+        terminal=True,
+    )
+    pos_guard = EventSpec(
+        name="pos_guard",
+        description="Always positive guard",
+        indicator=lambda _d: 1.0,
+        classification="domain_guard",
+        terminal=True,
+    )
+
+    def _run(mode: str, events: list[EventSpec], dt_min: float):
+        coupler = OnlineMacroMicroCoupler(
+            MacroModel("standard", events=events),
+            net,
+            coupling_config=OnlineCouplingConfig(
+                coupling_mode=mode, dt_step_s=0.5, solve_reactive_o2_diagnostic=False
+            ),
+            solver_options=SolverOptions(dt_initial_s=0.5, dt_max_s=0.5, dt_min_s=dt_min),
+        )
+        return coupler.run(t_end_s=0.5)
+
+    # 1. Wide window, dt_min=0.5 (1 rejection -> 13 micro evals)
+    r1 = _run("picard_tight", [ev_early, wide_guard], 0.5)
+    assert r1.n_failed_refinements == 1
+    assert r1.n_failed_refinement_updates == 13
+    assert r1.macro_result.manifest.closures["n_failed_refinement_updates"] == 13
+
+    # 2. Wide window, dt_min=0.125 (3 rejections -> 39 micro evals)
+    r2 = _run("picard_tight", [ev_early, wide_guard], 0.125)
+    assert r2.n_failed_refinements == 3
+    assert r2.n_failed_refinement_updates == 39
+    assert r2.macro_result.manifest.closures["n_failed_refinement_updates"] == 39
+
+    # 3. Narrow window backoff-and-recover (1 rejection -> 13 micro evals, physical termination)
+    r3 = _run("picard_tight", [ev_early, narrow_guard], 0.125)
+    assert r3.macro_result.termination.status == "event:early_31705"
+    assert r3.n_failed_refinements == 1
+    assert r3.n_failed_refinement_updates == 13
+
+    # 4. Two competing candidates in both registration orders: only rejected earliest candidate counted (13)
+    for evs in ([ev_early, ev_late, wide_guard], [ev_late, ev_early, wide_guard]):
+        r_pair = _run("picard_tight", evs, 0.5)
+        assert r_pair.n_failed_refinements == 1
+        assert r_pair.n_failed_refinement_updates == 13
+
+    # 5. Constant positive control (0 failed updates) & explicit_event control (0 failed micro updates)
+    r_pos = _run("picard_tight", [ev_early, pos_guard], 0.5)
+    assert r_pos.n_failed_refinements == 0
+    assert r_pos.n_failed_refinement_updates == 0
+
+    r_exp = _run("explicit_event", [ev_early, wide_guard], 0.5)
+    assert r_exp.n_failed_refinements == 1
+    assert r_exp.n_failed_refinement_updates == 0
